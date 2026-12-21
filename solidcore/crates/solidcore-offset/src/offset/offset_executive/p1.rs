@@ -4672,15 +4672,23 @@ fn offset_sheet_surface(
         )?;
         return Ok((sheet, made.bound));
     }
-    // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
-    // not proved again on the sheet. On: the bound the sheet's record states and its reader
-    // proves again from the stored numbers (`sheet_bound`), which the construction's last round
-    // already took on every patch (`CertifiedOffset::record_bound`, the same value bit for bit),
-    // proved here only where that round could not give it.
-    let bound = if kernel.uncertified() {
-        made.bound
-    } else if let Some(bound) = made.record_bound {
+    // The bound the sheet's record states and its reader proves again from the stored numbers
+    // (`sheet_bound`), which the construction's last round already took on every patch
+    // (`CertifiedOffset::record_bound`, the same value bit for bit), proved here only where that
+    // round could not give it. With "Certify geometry" off (`Kernel::uncertified`) that bound is
+    // taken when the round gave it; otherwise the construction's own bound is not one the reader
+    // proves on the stored numbers (it may read a hair larger), so the sheet states it unproved,
+    // as a sampled one, rather than as a proof its next import refuses.
+    let bound = if let Some(bound) = made.record_bound {
         bound
+    } else if kernel.uncertified() {
+        let sheet = crate::surface::offset_definition::sampled_sheet_surface(
+            made.surface,
+            base_surface,
+            distance,
+            made.bound,
+        )?;
+        return Ok((sheet, made.bound));
     } else {
         crate::surface::offset_definition::sheet_bound(kernel, &base_surface, &net, distance)?
     };
