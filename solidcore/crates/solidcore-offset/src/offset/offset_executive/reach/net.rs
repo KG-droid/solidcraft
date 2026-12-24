@@ -141,6 +141,17 @@ pub(super) fn length_bound(a: I3) -> f64 {
     )))
 }
 
+/// Where a net's normal line runs through a point ([`Net::normal_foot`]).
+#[derive(Debug, Clone, Copy)]
+struct NormalFoot {
+    /// The parameters and the signed distance along the normal, for the next search's start.
+    root: [f64; 3],
+    /// The parameters.
+    uv: [f64; 2],
+    /// Their rates as the point moves.
+    rate: [f64; 2],
+}
+
 /// A net's point and first partials over a box of its parameters, enclosed.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Jet {
@@ -1575,6 +1586,90 @@ impl Net {
             return Ok(None);
         };
         Ok(descend([u, v])?.map(|(uv, _)| uv))
+    }
+
+    /// The parameters `(u, v)` at which the net's normal line runs through `x`, and their rates
+    /// as `x` moves at each of `rates`: the root of `G(u, v) + e n(u, v) = x` in `(u, v, e)`,
+    /// `n` the net's unit normal, by Newton's steps from `start` (the last piece's root), or
+    /// from the net's own nearest point ([`Net::foot`]) with `e` its height there; `None` where
+    /// they end more than `tolerance` from `x`. A net and
+    /// every offset of it have one normal line at one `(u, v)`, so these are the parameters at
+    /// which any of them passes `x`, however far the net itself is from it: where a wall
+    /// stood, and where the point it carried is after a move. A choice of parameters only:
+    /// what is proved is proved at them, whatever they are.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    fn normal_foot(
+        &self,
+        x: Vec3,
+        rate: Vec3,
+        start: Option<[f64; 3]>,
+        tolerance: f64,
+    ) -> Result<Option<NormalFoot>> {
+        // the point `G + e n − x` and its partials in `u`, `v` and `e`
+        let at = |[u, v, e]: [f64; 3]| -> Result<Linearised<3>> {
+            let (Some(us), Some(vs)) = (self.parts(0, u, u), self.parts(1, v, v)) else {
+                return Ok(None);
+            };
+            let (Some(&pu), Some(&pv)) = (us.first(), vs.first()) else {
+                return Ok(None);
+            };
+            let (Some(bare), Some(moved)) = (
+                self.part_jet_of(pu, pv, Form::Lines, None, None)?,
+                self.part_jet_of(pu, pv, Form::Lines, None, Some(e))?,
+            ) else {
+                return Ok(None);
+            };
+            let n = middle(bare.su).cross(middle(bare.sv));
+            let length = n.length();
+            if !(length.is_finite() && length > 0.0) {
+                return Ok(None);
+            }
+            let n = n / length;
+            let (r, su, sv) = (middle(moved.p) - x, middle(moved.su), middle(moved.sv));
+            Ok(Some((
+                [r.x, r.y, r.z],
+                [[su.x, su.y, su.z], [sv.x, sv.y, sv.z], [n.x, n.y, n.z]],
+            )))
+        };
+        let solved = |start: [f64; 3]| -> Result<Option<NormalFoot>> {
+            let Some(root) = newton(start, &at, &inverse_of_columns3)? else {
+                return Ok(None);
+            };
+            let Some((off, j)) = at(root)? else {
+                return Ok(None);
+            };
+            let [a, b, c] = off;
+            // (Newton's steps ended without a root: no normal line through `x` there)
+            if Vec3::new(a, b, c).length() > tolerance {
+                return Ok(None);
+            }
+            Ok(inverse_of_columns3(&j).map(|[to_u, to_v, _]| {
+                let along = |[a, b, c]: [f64; 3]| Vec3::new(a, b, c).dot(rate);
+                let [u, v, _] = root;
+                NormalFoot {
+                    root,
+                    uv: [u, v],
+                    rate: [along(to_u), along(to_v)],
+                }
+            }))
+        };
+        if let Some(start) = start {
+            if let Some(found) = solved(start)? {
+                return Ok(Some(found));
+            }
+        }
+        let Some([u, v]) = self.foot(x, None)? else {
+            return Ok(None);
+        };
+        let Some((off, [_, _, n])) = at([u, v, 0.0])? else {
+            return Ok(None);
+        };
+        let ([a, b, c], [nx, ny, nz]) = (off, n);
+        let height = -Vec3::new(a, b, c).dot(Vec3::new(nx, ny, nz));
+        solved([u, v, height])
     }
 
     /// The parameters whose point is nearest `x` among the net's knots and the middles of
@@ -3541,6 +3636,187 @@ pub(super) fn section_nets_meet(
     Ok(best)
 }
 
+/// Whether the tangent planes of two nets, `a` and `b` their jets over boxes, are proved within
+/// the angle of sine `tangent_sine` of each other at every two points of the boxes:
+/// `|N_a × N_b| <= tangent_sine |N_a| |N_b|` for the normals `N = S_u × S_v`, enclosed.
+fn tangent_within(a: Jet, b: Jet, tangent_sine: f64) -> bool {
+    let (na, nb) = (cross(a.su, a.sv), cross(b.su, b.sv));
+    let across = cross(na, nb);
+    let least = dot(na, na).sqrt() * dot(nb, nb).sqrt();
+    // (a NaN fails)
+    least.lo > 0.0 && dot(across, across).sqrt().hi <= (Ivl::from(tangent_sine) * least).lo
+}
+
+/// Where the nets `a` and `b` touch along a piece of an edge ([`section_quadric_meets`]'s
+/// set-up): certified upper and lower bounds on the distance from the edge point of a point
+/// proved to be on `a` and, within `tolerance`, on `b`, for every parameter of the piece, or
+/// `None`.
+///
+/// Two faces that are tangent along their edge, moved alike, stay tangent, along the curve the
+/// edge is carried to. The nets do not cross there, so [`section_nets_cross`] proves nothing,
+/// and they need not end there on one row ([`joined_rows`]): each may be trimmed by the edge
+/// anywhere on it, and an offset's net lies a whole wall away from the edge. So each net is
+/// followed on its own along a straight path of its parameters, `w(t) = w_m + ẇ (t − t_m)`,
+/// `w_m` where its normal line runs through the edge's point and `ẇ` that foot's rate
+/// ([`Net::normal_foot`]; a choice only). Over the piece the mean-value form encloses the
+/// points' difference, `A(w_a(t)) − B(w_b(t)) ∈ A(w_a) − B(w_b) + (A′ẇ_a − B′ẇ_b) h`: no
+/// longer than `tolerance`, with the tangent planes within `tangent_sine` over the piece
+/// ([`tangent_within`]), it proves the touch. One net moved without the other, or the two by
+/// different distances, are apart by the difference and are not proved. The bound is the
+/// larger of the two points' distances from the edge point, enclosed the same way.
+///
+/// # Errors
+///
+/// A cancel.
+#[allow(clippy::too_many_arguments)] // the piece, its start and its two tolerances
+pub(super) fn section_nets_touch(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    guess: &Cell<[Option<[f64; 3]>; 2]>,
+    tangent_sine: f64,
+    tolerance: f64,
+) -> Result<Option<(f64, f64)>> {
+    let (x, rate) = (middle(mid.p), middle(mid.p_rate));
+    // a net's jets at the middle and over the piece, and its point's rate along its path
+    let followed = |n: &Net, start: Option<[f64; 3]>| -> Result<Option<([f64; 3], I3, Jet, I3)>> {
+        let Some(foot) = n.normal_foot(x, rate, start, tolerance)? else {
+            return Ok(None);
+        };
+        let ([u, v], [ru, rv]) = (foot.uv.map(Ivl::from), foot.rate.map(Ivl::from));
+        let (Some(at), Some(on)) = (
+            n.jet_as_built(u, v, x)?,
+            n.jet_as_built(u + ru * h, v + rv * h, x)?,
+        ) else {
+            return Ok(None);
+        };
+        let along = add(scale(on.su, ru), scale(on.sv, rv));
+        Ok(Some((foot.root, at.p, on, along)))
+    };
+    let [start_a, start_b] = guess.get();
+    let Some((root_a, at_a, on_a, along_a)) = followed(a, start_a)? else {
+        return Ok(None);
+    };
+    let Some((root_b, at_b, on_b, along_b)) = followed(b, start_b)? else {
+        return Ok(None);
+    };
+    guess.set([Some(root_a), Some(root_b)]);
+    let apart = length_bound(add(sub(at_a, at_b), scale(sub(along_a, along_b), h)));
+    // (a NaN fails)
+    let touch = apart <= tolerance && tangent_within(on_a, on_b, tangent_sine);
+    if !touch {
+        return Ok(None);
+    }
+    let from_edge =
+        |at: I3, along: I3| length_bound(add(sub(at, mid.p), scale(sub(along, over.p_rate), h)));
+    let upper = from_edge(at_a, along_a).max(from_edge(at_b, along_b));
+    let least = |at: I3| {
+        let [dx, dy, dz] = sub(at, mid.p).map(Ivl::mig);
+        sqrt(dx * dx + dy * dy + dz * dz)
+    };
+    let lower = least(at_a).max(least(at_b));
+    Ok(upper.is_finite().then_some((upper, lower)))
+}
+
+/// Where the nets `a` and `b`, tangent along an edge that ends at the vertex `p` in the
+/// direction `along`, meet the third surface `q` (a plane or a quadric) there: an upper bound
+/// on the distance from `p` of a point proved to be on `a` and `q` and, within `tolerance`, on
+/// `b`, where the tangent planes of `a` and `b` are within `tangent_sine`; or `None`. The three
+/// have no isolated root in the two nets' four parameters for Krawczyk's test to hold
+/// ([`plane_and_nets_meet`]), as along the edge ([`section_nets_touch`]). So `a` is followed
+/// along the path of its parameters that carries the edge on ([`Net::normal_foot`]), whose
+/// crossing with `q` is a root in one unknown, proved by Krawczyk's test; and `b` holds that
+/// point within `tolerance` where its normal line through it does.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn touching_nets_meet(
+    a: &Net,
+    b: &Net,
+    q: &Implicit,
+    p: Vec3,
+    along: Vec3,
+    tangent_sine: f64,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    // the third surface's equation and its gradient
+    let third = |x: I3| match *q {
+        Implicit::Plane { origin, normal } => {
+            let n = point(normal);
+            Some((dot(n, sub(x, point(origin))), n))
+        }
+        _ => quadric_value_and_gradient(q, x),
+    };
+    let Some(foot) = a.normal_foot(p, along, None, tolerance)? else {
+        return Ok(None);
+    };
+    let ([u0, v0], [ru, rv]) = (foot.uv, foot.rate);
+    let path = |s: Ivl| {
+        (
+            Ivl::from(u0) + Ivl::from(ru) * s,
+            Ivl::from(v0) + Ivl::from(rv) * s,
+        )
+    };
+    let at = |[s]: [f64; 1]| -> Result<Linearised<1>> {
+        let Some((x, su, sv)) = a.at(u0 + ru * s, v0 + rv * s)? else {
+            return Ok(None);
+        };
+        let rate = su * ru + sv * rv;
+        Ok(third(point(x)).map(|(f, g)| ([f.mid()], [[middle(g).dot(rate)]])))
+    };
+    let inverse = |j: &[[f64; 1]; 1]| {
+        let [[a]] = *j;
+        (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
+    };
+    let Some(root) = newton([0.0], &at, &inverse)? else {
+        return Ok(None);
+    };
+    let Some((_, j)) = at(root)? else {
+        return Ok(None);
+    };
+    let Some(c) = inverse(&j) else {
+        return Ok(None);
+    };
+    let value = |[s]: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
+        let (u, v) = path(s);
+        Ok(a.jet_near(u, v, p)?
+            .and_then(|g| third(g.p))
+            .map(|(f, _)| [f]))
+    };
+    let jacobian = |[s]: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
+        let (u, v) = path(s);
+        Ok(a.jet_near(u, v, p)?.and_then(|g| {
+            let rate = add(scale(g.su, Ivl::from(ru)), scale(g.sv, Ivl::from(rv)));
+            third(g.p).map(|(_, gradient)| [[dot(gradient, rate)]])
+        }))
+    };
+    let Some([s]) = krawczyk(root, c, &value, &jacobian)? else {
+        return Ok(None);
+    };
+    let (u, v) = path(s);
+    let Some(on_a) = a.jet_as_built(u, v, p)? else {
+        return Ok(None);
+    };
+    if !(matches!(q, Implicit::Plane { .. }) || super::quadric::on_nappe(q, on_a.p)) {
+        return Ok(None);
+    }
+    let Some(foot) = b.normal_foot(middle(on_a.p), along, None, tolerance)? else {
+        return Ok(None);
+    };
+    let [u, v] = foot.uv.map(Ivl::from);
+    let Some(on_b) = b.jet_as_built(u, v, p)? else {
+        return Ok(None);
+    };
+    // (a NaN fails)
+    let touch =
+        length_bound(sub(on_a.p, on_b.p)) <= tolerance && tangent_within(on_a, on_b, tangent_sine);
+    let reach = length_bound(sub(on_a.p, point(p))).max(length_bound(sub(on_b.p, point(p))));
+    Ok((touch && reach.is_finite()).then_some(reach))
+}
+
 /// Where the nets `a` and `b` cross in the normal sections of a piece of an edge. The meeting
 /// solves `F(y; t) = (A(u_a, v_a) − B(u_b, v_b), τ · (A − p)) = 0` in the four parameters,
 /// proved for every section of the piece by Krawczyk's operator with the root's first-order
@@ -4103,6 +4379,81 @@ mod tests {
             .unwrap();
         assert!((apart - 0.5).abs() < 1e-9, "{apart}");
         assert_eq!(joined_rows(&k, &moved(&a), &b, inside, 1e-6).unwrap(), None);
+    }
+
+    /// Two strips of the plane z = 0 lie over each other about the line y = 0, x in [9, 11],
+    /// where the edge between them runs: neither ends there. Moved 0.5 off that plane they touch
+    /// all along the line moved with them, 0.5 from the edge; continued past its end (11, 0, 0),
+    /// that line meets the cylinder r 12 about z, and the plane x = 12, `sqrt(1 + 0.25)` from it.
+    /// One moved alone, the two moved unlike, or turned to each other by more than the sine
+    /// allowed: nothing is proved.
+    #[test]
+    fn tangent_nets_touch_along_an_edge_that_neither_ends_at() {
+        let k = Kernel::default();
+        let (a, b) = (net(&k, &strip(-1.0, 0.5)), net(&k, &strip(-0.25, 1.0)));
+        let moved = |n: &Net, d: f64| Net {
+            offset: Some(d),
+            ..n.clone()
+        };
+        let (tolerance, sine) = (1e-6, 0.03);
+        // the edge's points (10 + t, 0, 0), t in [-1, 1]
+        let h = Ivl::new(-1.0, 1.0);
+        let zero = Ivl::from(0.0);
+        let piece = |t: Ivl| Moving {
+            p: [Ivl::from(10.0) + t, zero, zero],
+            p_rate: point(Vec3::X),
+            t: point(Vec3::X),
+            t_rate: [zero; 3],
+        };
+        let touch = |a: &Net, b: &Net| {
+            let guess = Cell::new([None; 2]);
+            section_nets_touch(a, b, &piece(h), &piece(zero), h, &guess, sine, tolerance).unwrap()
+        };
+        assert_eq!(
+            joined_rows(&k, &a, &b, Vec3::new(10.0, 0.0, 0.0), 1e-6).unwrap(),
+            None
+        );
+        let (upper, lower) = touch(&moved(&a, 0.5), &moved(&b, 0.5)).unwrap();
+        assert!(
+            lower <= 0.5 && 0.5 <= upper && upper - lower < 1e-9,
+            "{lower} {upper}"
+        );
+        assert_eq!(touch(&moved(&a, 0.5), &b), None);
+        assert_eq!(touch(&moved(&a, 0.5), &moved(&b, 0.4)), None);
+        // b turned about the edge: one line in common still, but no tangent plane
+        let turned = |angle: f64| {
+            let row = |y: f64| {
+                [9.0, 11.0]
+                    .map(|x| CPoint::new(x, y, y * angle, NOW))
+                    .to_vec()
+            };
+            let ends = || vec![0.0, 0.0, 1.0, 1.0];
+            let patch = Patch::new(vec![row(-0.25), row(1.0)], 1, 1, ends(), ends()).unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        assert!(touch(&a, &turned(0.02)).is_some());
+        assert_eq!(touch(&a, &turned(0.04)), None);
+
+        let end = Vec3::new(11.0, 0.0, 0.0);
+        let cylinder = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 12.0,
+            tan_angle: 0.0,
+        };
+        let plane = Implicit::Plane {
+            origin: Vec3::new(12.0, 0.0, 0.0),
+            normal: Vec3::X,
+        };
+        for q in [cylinder, plane] {
+            let meets = |a: &Net, b: &Net| {
+                touching_nets_meet(a, b, &q, end, Vec3::X, sine, tolerance).unwrap()
+            };
+            let reach = meets(&moved(&a, 0.5), &moved(&b, 0.5)).unwrap();
+            assert!((reach - sqrt(1.25)).abs() < 1e-9, "{reach}");
+            assert_eq!(meets(&moved(&a, 0.5), &b), None);
+            assert_eq!(meets(&a, &turned(0.04)), None);
+        }
     }
 
     /// Half a turn of a trapezoid swept about Z: a slanted side's wall keeps its sweep's
