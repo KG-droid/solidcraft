@@ -58,6 +58,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::math::MAX_DERIVATIVE;
 use crate::nurbs::srf_basic::Surface as Nurb;
+use crate::nurbs::srf_tool::p1::PATCH_SNAP_TOL;
 use crate::offset::construction::sheets::{offset_net_bound, offset_net_bound_unrounded, AxisMap};
 use crate::surface::procedural_blend::convert::{surface_of, surface_record};
 use crate::surface::procedural_blend::record::{OffsetDefinitionRecord, ParameterMapRecord};
@@ -772,23 +773,29 @@ impl OffsetDefinition {
         Ok((base, distance))
     }
 
-    /// This definition on `base`, a surface that runs on past its own base with the same
-    /// parameters: the surface the base was cut from. The net's bound is what `net` proves on it
-    /// (the same surface over the net's domain, its patches cut out of a longer one, so the same
-    /// but for rounding), or the bound as stated where nothing was proved
-    /// ([`OffsetDefinition::is_uncertified`]). `None` where the definition's base is not a
-    /// B-spline surface at its net's parameters, `base` is not one either, or does not run on past
-    /// it: only a B-spline surface keeps its parameters exactly where it is cut.
+    /// This definition on `base`, the surface its own base was cut from, at the same parameters
+    /// ([`with_knots_of_cut`]). The net's bound is what `net` proves on it, or the bound as stated
+    /// where nothing was proved ([`OffsetDefinition::is_uncertified`]). `None` where the
+    /// definition's base is not a B-spline surface at its net's parameters, `base` is not one
+    /// either, does not run on past it, or the net is not proved as near its offset: the definition
+    /// then stays on the base it has.
     ///
     /// # Errors
     ///
-    /// Those of [`sheet_bound`].
+    /// A cancel and an empty fuel tank; those of the domains.
     fn on_base(&self, k: &Kernel, base: &Surface, net: &BSplineSurface) -> Result<Option<Self>> {
-        let both = matches!(self.base.kind(), SurfaceKind::BSpline(_))
-            && matches!(base.kind(), SurfaceKind::BSpline(_));
-        if !both || self.map != OffsetMap::default() {
+        let (SurfaceKind::BSpline(own), SurfaceKind::BSpline(whole)) =
+            (self.base.kind(), base.kind())
+        else {
+            return Ok(None);
+        };
+        if self.map != OffsetMap::default() {
             return Ok(None);
         }
+        let Some(whole) = with_knots_of_cut(whole, own) else {
+            return Ok(None);
+        };
+        let base = Surface::from(whole);
         let (cut, all) = (
             self.base.natural_uv_domain_with_nurb(k)?,
             base.natural_uv_domain_with_nurb(k)?,
@@ -801,10 +808,16 @@ impl OffsetDefinition {
             return Ok(None);
         }
         let mut definition = self.clone();
-        definition.base = base.clone();
         if !self.uncertified {
-            definition.bound = sheet_bound(k, base, net, self.distance)?;
+            definition.bound = match sheet_bound(k, &base, net, self.distance) {
+                // (the same surface over the net, but for the cut's rounding: a bound that grew to
+                // more than twice what it was says that `base` is another one)
+                Ok(bound) if bound <= 2.0 * self.bound => bound,
+                Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+                _ => return Ok(None),
+            };
         }
+        definition.base = base;
         Ok(Some(definition))
     }
 
@@ -1240,15 +1253,44 @@ pub fn sampled_sheet_surface(
     Ok(surface)
 }
 
+/// The surface `whole` with its knots where `cut`, a part cut from it, has them. A cut that ends
+/// within [`PATCH_SNAP_TOL`] of a knot is taken at the knot and then scaled back to the end asked
+/// for (`extract_patch`), which moves every knot of the part by up to that, most by rounding only;
+/// a net made on the part has its patches between the part's knots, and must lie patch by patch on
+/// the whole's. What this moves of the surface is in the bound the net then proves on it. `None`
+/// where two of the whole's knots would fall together, or either has no net.
+fn with_knots_of_cut(whole: &BSplineSurface, cut: &BSplineSurface) -> Option<BSplineSurface> {
+    let mut nurb = whole.gw_nurb()?.clone();
+    let part = cut.gw_nurb()?;
+    let line_up = |knots: &mut [f64], of: &[f64]| -> bool {
+        let before = knots.to_vec();
+        for knot in knots.iter_mut() {
+            let off = |c: &f64| (c - *knot).abs();
+            let nearest = of.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b)));
+            if let Some(there) = nearest.filter(|c| off(c) <= PATCH_SNAP_TOL) {
+                *knot = there;
+            }
+        }
+        // rising knots still rise
+        let pairs = |k: &[f64]| -> Vec<bool> {
+            k.iter().zip(k.iter().skip(1)).map(|(a, b)| a < b).collect()
+        };
+        pairs(knots) == pairs(&before)
+    };
+    let kept =
+        line_up(nurb.u_knots_mut(), part.u_knots()) && line_up(nurb.v_knots_mut(), part.v_knots());
+    kept.then(|| BSplineSurface::from_nurb(nurb, false))
+}
+
 /// The offset sheet `sheet` with its definition on `whole`, the surface its base was cut from to
 /// the face ([`OffsetDefinition::on_base`]). The net stays the face's own; the definition says
 /// what surface the face is a part of, so a later move that makes the face grow follows that
-/// surface ([`OffsetDefinition::offset_by`]). A sheet whose base is no part of a longer one stays
-/// as it is.
+/// surface ([`OffsetDefinition::offset_by`]). A sheet whose base is no part of a longer one, or
+/// whose net is not proved on it, stays as it is.
 ///
 /// # Errors
 ///
-/// Those of [`sheet_bound`].
+/// A cancel and an empty fuel tank; those of the domains.
 pub fn sheet_on_whole_base(k: &Kernel, mut sheet: Surface, whole: &Surface) -> Result<Surface> {
     let longer = match (sheet.offset_definition(), sheet.kind()) {
         (Some(definition), SurfaceKind::BSpline(net)) => definition.on_base(k, whole, net)?,
@@ -1302,6 +1344,84 @@ mod tests {
         let bound = sheet_bound(k, &base, &net, 2.0).unwrap();
         let s = certified_sheet_surface(made.surface, base, 2.0, bound).unwrap();
         (s, bound)
+    }
+
+    /// A sheet made on a part of a surface says it is of the whole surface
+    /// ([`sheet_on_whole_base`]), also where the cut moved the part's knots by rounding, so that
+    /// the net's patches end beside the whole's knots, not on them: the offset of the sheet then
+    /// runs over all of it. A surface that is no longer one stays out, and so does one the net is
+    /// not the offset of (the same parabola 1 further along y): the sheet is as it was.
+    #[test]
+    fn a_sheet_made_on_a_part_is_of_the_whole_surface() {
+        let k = Kernel::default();
+        // the parabola's extrusion, its v the height, in patches between these heights
+        let heights = [0.0, 0.5, 5.0 / 3.0, 10.0 / 3.0, 20.0];
+        let whole = |y0: f64| {
+            let net = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+                .iter()
+                .map(|&(x, y)| heights.map(|z| CPoint::new(x, y + y0, z, NOW)).to_vec())
+                .collect();
+            let [bottom, inner @ .., top] = heights;
+            let mut v = vec![bottom, bottom];
+            v.extend(inner);
+            v.extend([top, top]);
+            let nurb = Nurb::new(net, 2, 1, vec![0., 0., 0., 1., 1., 1.], v).unwrap();
+            Surface::from(BSplineSurface::from_nurb(nurb, false))
+        };
+        let nurb = |s: &Surface| match s.kind() {
+            SurfaceKind::BSpline(b) => b.gw_nurb().unwrap().clone(),
+            other => panic!("a B-spline surface, not {other:?}"),
+        };
+        // a part cut at a knot, whose inner knots the cut moved
+        let inner = |s: &Surface| nurb(s).v_knots().get(2..4).unwrap().to_vec();
+        let part = (1..100)
+            .map(|i| {
+                let mut part = whole(0.0);
+                let top = 15.0 + f64::from(i) / 30.0;
+                part.trim_with_domain(&k, &mut Extent2d::from_bounds(0.0, 0.0, 1.0, top))
+                    .unwrap();
+                part
+            })
+            .find(|part| inner(part) != inner(&whole(0.0)))
+            .expect("a cut that moves a knot by rounding");
+        let made = certified_offset(&k, &nurb(&part), 2.0, 1e-6).unwrap();
+        let net = BSplineSurface::from_nurb(made.surface.clone(), false);
+        let bound = sheet_bound(&k, &part, &net, 2.0).unwrap();
+        let sheet = certified_sheet_surface(made.surface, part.clone(), 2.0, bound).unwrap();
+        assert!(
+            sheet_bound(&k, &whole(0.0), &net, 2.0).is_err(),
+            "the net's patches end beside the whole's knots"
+        );
+
+        let top = |s: &Surface| {
+            let moved = s.create_offset_surface(&k, 1.0, 1e-6).unwrap().unwrap();
+            moved.natural_uv_domain_with_nurb(&k).unwrap().max().y
+        };
+        let cut_at = part.natural_uv_domain_with_nurb(&k).unwrap().max().y;
+        assert!((top(&sheet) - cut_at).abs() < 1e-12);
+        let of_whole = sheet_on_whole_base(&k, sheet.clone(), &whole(0.0)).unwrap();
+        assert!((top(&of_whole) - 20.0).abs() < 1e-12);
+        let proved = of_whole.offset_definition().unwrap().bound();
+        assert!(
+            proved <= 1e-6,
+            "the same surface but for rounding: {proved:e}"
+        );
+        // the whole offset by 2 + 1, at the top of the parabola (y = 5), above the cut
+        let moved = of_whole
+            .create_offset_surface(&k, 1.0, 1e-6)
+            .unwrap()
+            .unwrap();
+        let at = moved.evaluate_point(&k, Point2::new(0.5, 19.0)).unwrap();
+        let side = at.y - 5.0;
+        assert!(
+            (side.abs() - 3.0).abs() < 1e-9 && at.x.abs() < 1e-9 && (at.z - 19.0).abs() < 1e-9,
+            "{at:?}"
+        );
+
+        let same = sheet_on_whole_base(&k, sheet.clone(), &part).unwrap();
+        assert!((top(&same) - cut_at).abs() < 1e-12);
+        let elsewhere = sheet_on_whole_base(&k, sheet, &whole(1.0)).unwrap();
+        assert!((top(&elsewhere) - cut_at).abs() < 1e-12);
     }
 
     /// check-once: a certified offset sheet has a content digest (the body check keeps its faces

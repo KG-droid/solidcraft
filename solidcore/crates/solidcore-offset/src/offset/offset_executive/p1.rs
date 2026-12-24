@@ -1586,20 +1586,6 @@ impl OffsetExecutive {
         approximation_tol_3d: f64,
         notifications: &mut NotificationStores<'_>,
     ) -> Result<()> {
-        // (not upstream) each offset face's base as it is before the shrink cuts it to the face:
-        // the surface its sheet's definition keeps ([`onto_whole_base`])
-        let mut whole: BTreeMap<FaceId, Surface> = BTreeMap::new();
-        for f in bp1::faces(brep, None)? {
-            if let Some(SurfaceKind::OffsetSurface(offset)) =
-                brep.face(f)?.surface.as_ref().map(Surface::kind)
-            {
-                let base = offset
-                    .extended_base_surface()
-                    .unwrap_or_else(|| offset.base_surface());
-                whole.insert(f, base.clone());
-            }
-        }
-
         // remove curve and surface portions not used by edges and faces (status
         // ignored upstream)
         shrink_geometry(kernel, brep)?;
@@ -1645,12 +1631,12 @@ impl OffsetExecutive {
                     coarsest,
                     kernel.uncertified(),
                 )?;
-                let (net, bound) = onto_whole_base(kernel, net, bound, whole.get(&f))?;
+                let (net, bound) = onto_whole_base(kernel, net, bound, &cut)?;
                 fix.push((f, net, bound));
                 continue;
             }
-            let (approximation, bound) =
-                onto_whole_base(kernel, approximation, bound, whole.get(&f))?;
+            // (not upstream) the definition keeps the surface the base was cut from
+            let (approximation, bound) = onto_whole_base(kernel, approximation, bound, offset)?;
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -4992,23 +4978,24 @@ fn offset_sheet_surface(
     Ok((sheet, bound, circle_joints))
 }
 
-/// The offset sheet `sheet`, of net bound `bound`, with its definition on `whole`, its base as it
-/// was before the shrink cut it to the face, and the bound of its net on that
-/// ([`crate::surface::offset_definition::sheet_on_whole_base`]).
+/// The offset sheet `sheet`, of net bound `bound`, made of `offset`, with its definition on the
+/// surface the offset's base was cut from
+/// ([`crate::surface::offset_surface::OffsetSurface::whole_base`]), and the bound of its net on
+/// that ([`crate::surface::offset_definition::sheet_on_whole_base`]).
 ///
 /// # Errors
 ///
-/// Those of [`crate::surface::offset_definition::sheet_bound`].
+/// Those of [`crate::surface::offset_definition::sheet_on_whole_base`] and of the cut.
 fn onto_whole_base(
     kernel: &Kernel,
     sheet: Surface,
     bound: f64,
-    whole: Option<&Surface>,
+    offset: &OffsetSurface,
 ) -> Result<(Surface, f64)> {
-    let Some(whole) = whole else {
+    let Some(whole) = offset.whole_base(kernel)? else {
         return Ok((sheet, bound));
     };
-    let sheet = crate::surface::offset_definition::sheet_on_whole_base(kernel, sheet, whole)?;
+    let sheet = crate::surface::offset_definition::sheet_on_whole_base(kernel, sheet, &whole)?;
     let bound = sheet
         .offset_definition()
         .map_or(bound, |definition| bound.max(definition.bound()));

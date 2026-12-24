@@ -62,7 +62,7 @@ use crate::blend::fillet_section::certificate::{
     curve_derivs_over, knot_cuts, nurbs_partials_over_box, nurbs_partials_over_piece,
     nurbs_partials_over_piece_about, partials_hull, NurbsCurve,
 };
-use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::interval::{round_down, round_up, Ivl};
 use crate::blend::fillet_section::station::{nurbs_partials, span, Nurbs};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
@@ -140,6 +140,11 @@ pub(super) fn length_bound(a: I3) -> f64 {
         x.mag() * x.mag() + y.mag() * y.mag() + z.mag() * z.mag(),
     )))
 }
+
+/// A net followed along a straight path of its parameters over a piece of an edge
+/// ([`section_nets_touch`]): its foot's root, its point at the piece's middle, its jets over the
+/// piece ([`Net::jets_as_built`]), and its point's rate along the path over the piece.
+type Followed = ([f64; 3], I3, Vec<Jet>, I3);
 
 /// Where a net's normal line runs through a point ([`Net::normal_foot`]).
 #[derive(Debug, Clone, Copy)]
@@ -1066,19 +1071,72 @@ impl Net {
         let (Some(us), Some(vs)) = (self.parts(0, u.lo, u.hi), self.parts(1, v.lo, v.hi)) else {
             return Ok(None);
         };
-        let mut out: Option<Jet> = None;
-        for &pu in &us {
-            for &pv in &vs {
+        Ok(self
+            .jets_over(&us, &vs, about)?
+            .and_then(|jets| jets.into_iter().reduce(Jet::hull)))
+    }
+
+    /// [`Net::jet_as_built`] piece by piece, centred `about`: each part of the box
+    /// ([`Net::parts`]), cut at the knots ([`Net::cut_at_knots`]); every point of the box is in
+    /// one of them. At a knot, and at a side the net is extended past, the tangent plane may
+    /// carry on where the curvature does not: an offset's partials jump in length there and
+    /// keep their plane, and the hull over both sides is far wider in direction than either.
+    fn jets_as_built(&self, u: Ivl, v: Ivl, about: Option<Vec3>) -> Result<Option<Vec<Jet>>> {
+        let (Some(us), Some(vs)) = (self.parts(0, u.lo, u.hi), self.parts(1, v.lo, v.hi)) else {
+            return Ok(None);
+        };
+        self.jets_over(
+            &Self::cut_at_knots(&self.cn.u, us),
+            &Self::cut_at_knots(&self.cn.v, vs),
+            about,
+        )
+    }
+
+    /// The parts `parts` of a direction of knots `knots`, those on the knots ([`Part::On`]) cut
+    /// at every knot inside them, so that each lies on one polynomial piece. A point on an inner
+    /// knot is held by a box to either side of it, one rounding step wide.
+    fn cut_at_knots(knots: &[f64], parts: Vec<Part>) -> Vec<Part> {
+        let (first, last) = (knots.first().copied(), knots.last().copied());
+        let mut out = Vec::new();
+        for part in parts {
+            let Part::On(a, b) = part else {
+                out.push(part);
+                continue;
+            };
+            let inner = first.is_some_and(|k| k < a) && last.is_some_and(|k| a < k);
+            if a == b && inner && knots.contains(&a) {
+                out.extend([Part::On(round_down(a), a), Part::On(a, round_up(a))]);
+                continue;
+            }
+            let mut from = a;
+            for &knot in knots {
+                // (the knots rise; a repeated one cuts once)
+                if from < knot && knot < b {
+                    out.push(Part::On(from, knot));
+                    from = knot;
+                }
+            }
+            out.push(Part::On(from, b));
+        }
+        out
+    }
+
+    /// The jets over the boxes of every part `us` with every part `vs`, each within
+    /// [`Net::tolerance`] of the surface as built ([`Net::near_as_built`]), or `None`.
+    fn jets_over(&self, us: &[Part], vs: &[Part], about: Option<Vec3>) -> Result<Option<Vec<Jet>>> {
+        let mut out = Vec::new();
+        for &pu in us {
+            for &pv in vs {
                 let Some(jet) = self.part_jet(pu, pv, Form::Either, about)? else {
                     return Ok(None);
                 };
                 if !self.near_as_built(pu, pv, jet) {
                     return Ok(None);
                 }
-                out = Some(out.map_or(jet, |h| h.hull(jet)));
+                out.push(jet);
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Whether a part's points past a continued side ([`Part::Beyond`]) are each within
@@ -3636,15 +3694,24 @@ pub(super) fn section_nets_meet(
     Ok(best)
 }
 
-/// Whether the tangent planes of two nets, `a` and `b` their jets over boxes, are proved within
-/// the angle of sine `tangent_sine` of each other at every two points of the boxes:
-/// `|N_a × N_b| <= tangent_sine |N_a| |N_b|` for the normals `N = S_u × S_v`, enclosed.
-fn tangent_within(a: Jet, b: Jet, tangent_sine: f64) -> bool {
-    let (na, nb) = (cross(a.su, a.sv), cross(b.su, b.sv));
-    let across = cross(na, nb);
-    let least = dot(na, na).sqrt() * dot(nb, nb).sqrt();
-    // (a NaN fails)
-    least.lo > 0.0 && dot(across, across).sqrt().hi <= (Ivl::from(tangent_sine) * least).lo
+/// Whether the tangent planes of two nets, `a` and `b` their jets over the pieces of a box each
+/// ([`Net::jets_as_built`]), are proved within the angle of sine `tangent_sine` of each other at
+/// every two points of the boxes: `|N_a × N_b| <= tangent_sine |N_a| |N_b|` for the normals
+/// `N = S_u × S_v`, enclosed, for every piece of the one with every piece of the other.
+fn tangent_within(a: &[Jet], b: &[Jet], tangent_sine: f64) -> bool {
+    let normals = |jets: &[Jet]| -> Vec<I3> { jets.iter().map(|j| cross(j.su, j.sv)).collect() };
+    let (of_a, of_b) = (normals(a), normals(b));
+    !of_a.is_empty()
+        && !of_b.is_empty()
+        && of_a.iter().all(|&na| {
+            of_b.iter().all(|&nb| {
+                let across = cross(na, nb);
+                let least = dot(na, na).sqrt() * dot(nb, nb).sqrt();
+                // (a NaN fails)
+                least.lo > 0.0
+                    && dot(across, across).sqrt().hi <= (Ivl::from(tangent_sine) * least).lo
+            })
+        })
 }
 
 /// Where the nets `a` and `b` touch along a piece of an edge ([`section_quadric_meets`]'s
@@ -3681,18 +3748,21 @@ pub(super) fn section_nets_touch(
 ) -> Result<Option<(f64, f64)>> {
     let (x, rate) = (middle(mid.p), middle(mid.p_rate));
     // a net's jets at the middle and over the piece, and its point's rate along its path
-    let followed = |n: &Net, start: Option<[f64; 3]>| -> Result<Option<([f64; 3], I3, Jet, I3)>> {
+    let followed = |n: &Net, start: Option<[f64; 3]>| -> Result<Option<Followed>> {
         let Some(foot) = n.normal_foot(x, rate, start, tolerance)? else {
             return Ok(None);
         };
         let ([u, v], [ru, rv]) = (foot.uv.map(Ivl::from), foot.rate.map(Ivl::from));
         let (Some(at), Some(on)) = (
             n.jet_as_built(u, v, x)?,
-            n.jet_as_built(u + ru * h, v + rv * h, x)?,
+            n.jets_as_built(u + ru * h, v + rv * h, n.centred(x))?,
         ) else {
             return Ok(None);
         };
-        let along = add(scale(on.su, ru), scale(on.sv, rv));
+        let Some(over) = on.iter().copied().reduce(Jet::hull) else {
+            return Ok(None);
+        };
+        let along = add(scale(over.su, ru), scale(over.sv, rv));
         Ok(Some((foot.root, at.p, on, along)))
     };
     let [start_a, start_b] = guess.get();
@@ -3705,7 +3775,7 @@ pub(super) fn section_nets_touch(
     guess.set([Some(root_a), Some(root_b)]);
     let apart = length_bound(add(sub(at_a, at_b), scale(sub(along_a, along_b), h)));
     // (a NaN fails)
-    let touch = apart <= tolerance && tangent_within(on_a, on_b, tangent_sine);
+    let touch = apart <= tolerance && tangent_within(&on_a, &on_b, tangent_sine);
     if !touch {
         return Ok(None);
     }
@@ -3797,7 +3867,10 @@ pub(super) fn touching_nets_meet(
         return Ok(None);
     };
     let (u, v) = path(s);
-    let Some(on_a) = a.jet_as_built(u, v, p)? else {
+    let Some(parts_a) = a.jets_as_built(u, v, a.centred(p))? else {
+        return Ok(None);
+    };
+    let Some(on_a) = parts_a.iter().copied().reduce(Jet::hull) else {
         return Ok(None);
     };
     if !(matches!(q, Implicit::Plane { .. }) || super::quadric::on_nappe(q, on_a.p)) {
@@ -3807,12 +3880,15 @@ pub(super) fn touching_nets_meet(
         return Ok(None);
     };
     let [u, v] = foot.uv.map(Ivl::from);
-    let Some(on_b) = b.jet_as_built(u, v, p)? else {
+    let Some(parts_b) = b.jets_as_built(u, v, b.centred(p))? else {
+        return Ok(None);
+    };
+    let Some(on_b) = parts_b.iter().copied().reduce(Jet::hull) else {
         return Ok(None);
     };
     // (a NaN fails)
-    let touch =
-        length_bound(sub(on_a.p, on_b.p)) <= tolerance && tangent_within(on_a, on_b, tangent_sine);
+    let touch = length_bound(sub(on_a.p, on_b.p)) <= tolerance
+        && tangent_within(&parts_a, &parts_b, tangent_sine);
     let reach = length_bound(sub(on_a.p, point(p))).max(length_bound(sub(on_b.p, point(p))));
     Ok((touch && reach.is_finite()).then_some(reach))
 }

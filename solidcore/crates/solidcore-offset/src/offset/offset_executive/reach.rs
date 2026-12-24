@@ -6331,16 +6331,15 @@ fn corner(
                         }
                         nearest
                     };
-                    let meeting = match meeting {
-                        Some(reach) => Some(reach),
-                        None => {
-                            let plane = Implicit::Plane {
-                                origin: x.point,
-                                normal: x.raw,
-                            };
-                            let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
-                            touching_corner(b, at, p, faces, (m, n), &plane)?
-                        }
+                    let meeting = if meeting.is_some() {
+                        meeting
+                    } else {
+                        let plane = Implicit::Plane {
+                            origin: x.point,
+                            normal: x.raw,
+                        };
+                        let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
+                        touching_corner(b, at, p, &faces, (m, n), &plane)?
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }
@@ -6349,13 +6348,12 @@ fn corner(
                 // of them): where the row the nets share crosses the quadric, or, for nets
                 // that share no row at the vertex, where the edge they touch along does
                 (&[], [q], [m, n]) => {
-                    let meeting = match net::quadric_and_joined_nets_meet(m, n, q, p, at.tolerance)?
-                    {
-                        Some(reach) => Some(reach),
-                        None => {
-                            let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
-                            touching_corner(b, at, p, faces, (m, n), q)?
-                        }
+                    let joined = net::quadric_and_joined_nets_meet(m, n, q, p, at.tolerance)?;
+                    let meeting = if joined.is_some() {
+                        joined
+                    } else {
+                        let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
+                        touching_corner(b, at, p, &faces, (m, n), q)?
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }
@@ -6566,11 +6564,11 @@ fn touching_corner(
     b: &Brep,
     at: &Corner,
     p: Vec3,
-    faces: Vec<FaceId>,
+    faces: &[FaceId],
     (m, n): (&net::Net, &net::Net),
     q: &Implicit,
 ) -> Result<Option<f64>> {
-    let [f, g] = faces.as_slice() else {
+    let [f, g] = faces else {
         return Ok(None);
     };
     let mut nearest: Option<f64> = None;

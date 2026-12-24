@@ -22945,8 +22945,9 @@ fn two_smooth_walls_of_a_shell_move_together_along_their_tangent_edge() {
 /// cut, they part, and the move was refused (`ReachUncertified`).
 ///
 /// A shell of thickness `3 + d` has its walls and its floor `3 + d` in from the outside. So the
-/// walls moved by `d` and then the floor by `d` give the solid the thicker shell gives, to each
-/// body's tolerance over the inside's area, under `2 (60 + 48) 20 + 60 * 48`.
+/// walls moved by `d` give the solid that shell gives, but for the floor: at 3, not at `3 + d`.
+/// Above both floors, over the plane z = 5, the two are one solid, to each body's tolerance over
+/// the inside's area, under `2 (60 + 48) 20 + 60 * 48`.
 #[test]
 fn two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell() {
     all_fixes();
@@ -22961,6 +22962,13 @@ fn two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell() {
     let crate::sweep::Curve::Nurbs { points, .. } = &whole[0] else {
         panic!("a spline");
     };
+    // the second half's end handles a tenth shorter: tangent to the first there still, but not of
+    // one curvature with it, or the loft would make one wall of the two
+    let mut points = points.clone();
+    for (end, handle) in [(9, 10), (18, 17)] {
+        points[handle] =
+            [0, 1, 2, 3].map(|c| points[end][c] + 0.9 * (points[handle][c] - points[end][c]));
+    }
     let section = |size: f64, z: f64| {
         [0, 9]
             .map(|from| crate::sweep::Curve::Nurbs {
@@ -23008,13 +23016,16 @@ fn two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell() {
         offset_faces(&b, &o, &walls, d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
         sound(&b, d, "walls");
         assert_eq!(b.counts().unwrap(), counts, "{d}");
-        let o = order(&b);
-        let floor = face(&b, &o, |bx| bx.min().z > 2.0 && bx.max().z < 4.0);
-        offset_faces(&b, &o, &[floor], d).unwrap_or_else(|e| panic!("{d}, floor: {e:?}"));
-        sound(&b, d, "floor");
-        let thicker = cup(3.0 + d);
-        let slack = (b.tolerance().unwrap() + thicker.tolerance().unwrap()) * 7200.0;
-        let (got, want) = (volume(&b), volume(&thicker));
+        // above every floor, 2 to 4 up, the two bodies are one solid
+        let above = |body: Body| {
+            let base = make_box([-50.0, -50.0, -5.0], [100.0, 100.0, 10.0]).unwrap();
+            crate::boolean::boolean(body, base, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let (moved, thicker) = (above(b), above(cup(3.0 + d)));
+        let slack = (moved.tolerance().unwrap() + thicker.tolerance().unwrap()) * 7200.0;
+        let (got, want) = (volume(&moved), volume(&thicker));
         assert!(
             (got - want).abs() <= slack + 1e-9 * want,
             "{d}: {got} vs {want} within {slack}"
