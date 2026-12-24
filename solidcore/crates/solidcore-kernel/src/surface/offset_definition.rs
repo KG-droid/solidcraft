@@ -1354,8 +1354,9 @@ mod tests {
     #[test]
     fn a_sheet_made_on_a_part_is_of_the_whole_surface() {
         let k = Kernel::default();
-        // the parabola's extrusion, its v the height, in patches between these heights
-        let heights = [0.0, 0.5, 5.0 / 3.0, 10.0 / 3.0, 20.0];
+        // the parabola's extrusion, its v the height, in patches between these heights, the
+        // lowest where an earlier cut just under the knot at 1 left it
+        let heights = [0.99998, 1.0, 5.0 / 3.0, 10.0 / 3.0, 20.0];
         let whole = |y0: f64| {
             let net = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
                 .iter()
@@ -1372,13 +1373,15 @@ mod tests {
             SurfaceKind::BSpline(b) => b.gw_nurb().unwrap().clone(),
             other => panic!("a B-spline surface, not {other:?}"),
         };
-        // a part cut at a knot, whose inner knots the cut moved
-        let inner = |s: &Surface| nurb(s).v_knots().get(2..4).unwrap().to_vec();
+        // a part cut nearer that knot: a cut that close under a knot ends a little below it, by a
+        // step scaled to where it was asked for, so rounding steps beside the first cut's end. It
+        // is taken at that end and the part scaled back, which moves the inner knots
+        let inner = |s: &Surface| nurb(s).v_knots().get(2..5).unwrap().to_vec();
         let part = (1..100)
             .map(|i| {
                 let mut part = whole(0.0);
-                let top = 15.0 + f64::from(i) / 30.0;
-                part.trim_with_domain(&k, &mut Extent2d::from_bounds(0.0, 0.0, 1.0, top))
+                let bottom = 1.0 - f64::from(i) * 1e-9;
+                part.trim_with_domain(&k, &mut Extent2d::from_bounds(0.0, bottom, 1.0, 15.0))
                     .unwrap();
                 part
             })
