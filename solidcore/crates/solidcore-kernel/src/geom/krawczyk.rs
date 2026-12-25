@@ -10,7 +10,8 @@
 //! the mean-value form holds along every segment [Neumaier 1990, §2.1]). [`krawczyk`] takes
 //! `C` (an approximate inverse of `F′` at `ỹ`, [`newton`]'s or a caller's), `F` at a point
 //! box and `F′` over a box as closures, starts from a box of twice Newton's step about `ỹ`
-//! and widens it (epsilon-inflation) for at most [`KRAWCZYK_STEPS`] steps. The small
+//! and widens it (epsilon-inflation) for at most [`KRAWCZYK_STEPS`] steps, first every side
+//! together, then, where that proves nothing, each side by what its own `K` needs. The small
 //! inverses take their matrices by columns, as the callers' `F′` closures give them.
 //!
 //! | Rust | Upstream |
@@ -125,41 +126,72 @@ pub fn krawczyk_region<const N: usize>(
     };
     let cf: [Ivl; N] = c.map(|row| times(&row, &f));
     // the first box: twice Newton's step from the middle, and a little more
-    let mut radius = cf.map(|x| 2.0 * x.mag());
-    for (r, m) in radius.iter_mut().zip(&mid) {
+    let mut first = cf.map(|x| 2.0 * x.mag());
+    for (r, m) in first.iter_mut().zip(&mid) {
         *r = round_up(*r + 1e-12 * (1.0 + m.abs()));
     }
-    for _ in 0..KRAWCZYK_STEPS {
-        let mut y = mid.map(Ivl::from);
-        for ((yi, &m), &r) in y.iter_mut().zip(&mid).zip(&radius) {
-            if !r.is_finite() {
+    for widening in [Widening::Together, Widening::Each] {
+        // whether a side was wider than its `K` needed: where none was, both widenings make
+        // the same boxes
+        let mut spare = false;
+        let mut radius = first;
+        for _ in 0..KRAWCZYK_STEPS {
+            let mut y = mid.map(Ivl::from);
+            for ((yi, &m), &r) in y.iter_mut().zip(&mid).zip(&radius) {
+                if !r.is_finite() {
+                    return Ok(None);
+                }
+                *yi = Ivl::new(m - r, m + r);
+            }
+            let Some(j) = jacobian(y)? else {
                 return Ok(None);
+            };
+            // the crate's one operator (#15140), in its order: `F′` by rows from the columns
+            // given
+            let rows: [[Ivl; N]; N] = core::array::from_fn(|r| {
+                core::array::from_fn(|col| {
+                    j.get(col).and_then(|cl| cl.get(r)).copied().unwrap_or(ZERO)
+                })
+            });
+            let (cm, _) = contraction(&c, &rows);
+            let k = k_operator(&mid, &c, &f, &cm, &y);
+            let inside = k.iter().zip(&y).all(|(a, b)| a.lo > b.lo && a.hi < b.hi);
+            if inside {
+                let mut out = k;
+                for (o, b) in out.iter_mut().zip(&y) {
+                    *o = Ivl::new(o.lo.max(b.lo), o.hi.min(b.hi));
+                }
+                return Ok(Some((out, y)));
             }
-            *yi = Ivl::new(m - r, m + r);
-        }
-        let Some(j) = jacobian(y)? else {
-            return Ok(None);
-        };
-        // the crate's one operator (#15140), in its order: `F′` by rows from the columns given
-        let rows: [[Ivl; N]; N] = core::array::from_fn(|r| {
-            core::array::from_fn(|col| j.get(col).and_then(|cl| cl.get(r)).copied().unwrap_or(ZERO))
-        });
-        let (cm, _) = contraction(&c, &rows);
-        let k = k_operator(&mid, &c, &f, &cm, &y);
-        let inside = k.iter().zip(&y).all(|(a, b)| a.lo > b.lo && a.hi < b.hi);
-        if inside {
-            let mut out = k;
-            for (o, b) in out.iter_mut().zip(&y) {
-                *o = Ivl::new(o.lo.max(b.lo), o.hi.min(b.hi));
+            for ((r, ki), &m) in radius.iter_mut().zip(&k).zip(&mid) {
+                let reach = (ki.lo - m).abs().max((ki.hi - m).abs());
+                spare |= reach < *r;
+                let from = match widening {
+                    Widening::Together => reach.max(*r),
+                    Widening::Each => reach,
+                };
+                *r = round_up(1.5 * from + 1e-12 * (1.0 + m.abs()));
             }
-            return Ok(Some((out, y)));
         }
-        for ((r, ki), &m) in radius.iter_mut().zip(&k).zip(&mid) {
-            let reach = (ki.lo - m).abs().max((ki.hi - m).abs());
-            *r = round_up(1.5 * reach.max(*r) + 1e-12 * (1.0 + m.abs()));
+        if !spare {
+            break;
         }
     }
     Ok(None)
+}
+
+/// How [`krawczyk_region`] makes its next box from one `K` was not inside. Either only
+/// chooses the box to try: the root is proved by the strict inclusion alone.
+#[derive(Clone, Copy)]
+enum Widening {
+    /// Every side by at least half again. Where one unknown moves much faster than another
+    /// (`F′` far steeper in the other), its `K` grows with the other's side by the same
+    /// factor and may never come inside.
+    Together,
+    /// Each side to half again what its own `K` needs, so that a side already wide enough
+    /// stops growing and the others catch up (Rump's epsilon-inflation, which ends inside
+    /// where `|I − C F′|` contracts, whatever the unknowns' scales).
+    Each,
 }
 
 /// The contraction of Krawczyk's operator for the preconditioner `y` (rows) and `F′` over a
@@ -476,6 +508,31 @@ mod tests {
         // the box holds √2 (its square brackets 2) and is no wider than the first box
         assert!(b.lo * b.lo < 2.0 && 2.0 < b.hi * b.hi, "{b:?}");
         assert!(b.hi - b.lo < 1e-10, "{b:?}");
+    }
+
+    #[test]
+    fn a_root_is_proved_where_one_unknown_moves_much_faster_than_the_other() {
+        // x² = 2 and t = 3, whose root is (√2, 3), with x's partial of the second equation
+        // known only to ±13: t's side of the box must be over 13 times x's, which it never is
+        // while both grow by one factor
+        let mid = [core::f64::consts::SQRT_2, 3.0];
+        let c = [[1.0 / (2.0 * mid[0]), 0.0], [0.0, 1.0]];
+        let f = |y: [Ivl; 2]| -> Result<Option<[Ivl; 2]>> {
+            let error = Ivl::new(-1e-9, 1e-9);
+            Ok(Some([
+                y[0] * y[0] - Ivl::from(2.0) + error,
+                y[1] - Ivl::from(3.0),
+            ]))
+        };
+        let j = |y: [Ivl; 2]| -> Result<Option<[[Ivl; 2]; 2]>> {
+            Ok(Some([
+                [Ivl::from(2.0) * y[0], Ivl::new(-13.0, 13.0)],
+                [Ivl::from(0.0), Ivl::from(1.0)],
+            ]))
+        };
+        let [x, t] = krawczyk(mid, c, &f, &j).unwrap().unwrap();
+        assert!(x.lo * x.lo < 2.0 && 2.0 < x.hi * x.hi, "{x:?}");
+        assert!(t.lo < 3.0 && 3.0 < t.hi, "{t:?}");
     }
 
     #[test]

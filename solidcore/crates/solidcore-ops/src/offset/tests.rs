@@ -23255,9 +23255,18 @@ fn two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell() {
             })
             .to_vec()
     };
-    let cup = |thickness: f64| {
+    moves_to_the_thicker_shell(&[1.0, -1.0, 0.2, -0.2], || {
         let sections = [section(0.8, 0.0), section(1.0, 10.0), section(0.95, 20.0)];
-        let b = crate::sweep::loft(&sections, 2, true).unwrap();
+        crate::sweep::loft(&sections, 2, true).unwrap()
+    });
+}
+
+/// Moves both inner walls of `solid` (20 high on z = 0, two walls round it), shelled 3 mm open at
+/// its top, by each of `distances`, and holds each to the shell of thickness `3 + d`
+/// ([`two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell`]).
+fn moves_to_the_thicker_shell(distances: &[f64], solid: impl Fn() -> Body) {
+    let cup = |thickness: f64| {
+        let b = solid();
         let o = order(&b);
         let top = face(&b, &o, |bx| bx.min().z > 19.0);
         shell(&b, &o, &[top], -thickness).unwrap_or_else(|e| panic!("{thickness}: {e:?}"));
@@ -23268,7 +23277,7 @@ fn two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell() {
         let report = b.check(crate::CheckLevel::All).unwrap();
         assert_eq!(report.failures, 0, "{d}, {what}: {}", report.text);
     };
-    for d in [1.0, -1.0, 0.2, -0.2] {
+    for &d in distances {
         let b = cup(3.0);
         let o = order(&b);
         // the inner walls start on the floor, 3 up; the outer ones at 0 and the rim at 20
@@ -23301,4 +23310,45 @@ fn two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell() {
             "{d}: {got} vs {want} within {slack}"
         );
     }
+}
+
+/// The walls of [`two_smooth_leaning_walls_of_a_shell_move_together_to_the_thicker_shell`], each
+/// one Bezier span round, drawn out straight at a draft and lofted. Where such a wall meets the
+/// flat floor or rim, its extension past its end is far steeper along the edge than across it, and
+/// the meeting there was not proved however short the piece of the edge (`ReachUncertified`).
+#[test]
+fn smooth_drafted_and_bulging_walls_of_a_shell_move_together_to_the_thicker_shell() {
+    all_fixes();
+    let section = |size: f64, z: f64| {
+        [
+            [[30., 0.], [30., 25.], [0., 30.], [-30., 25.], [-30., 0.]],
+            [[-30., 0.], [-30., -18.], [0., -20.], [30., -18.], [30., 0.]],
+        ]
+        .map(|points| crate::sweep::Curve::Nurbs {
+            degree: 4,
+            points: points
+                .iter()
+                .map(|p| [size * p[0], size * p[1], z, 1.0])
+                .collect(),
+            knots: [[0.0; 5], [1.0; 5]].concat(),
+        })
+        .to_vec()
+    };
+    for draft in [15.0_f64, -15.0] {
+        moves_to_the_thicker_shell(&[1.0, -1.0, 0.2], || {
+            crate::sweep::extrude(
+                &section(1.0, 0.0),
+                [0.0, 0.0, 1.0],
+                20.0,
+                draft.to_radians(),
+                crate::sweep::DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        });
+    }
+    moves_to_the_thicker_shell(&[1.0, -1.0, 0.2], || {
+        let sections = [section(0.7, 0.0), section(0.95, 10.0), section(1.0, 20.0)];
+        crate::sweep::loft(&sections, 2, true).unwrap()
+    });
 }
