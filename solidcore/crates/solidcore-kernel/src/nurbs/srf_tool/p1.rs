@@ -1325,6 +1325,39 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
     false
 }
 
+/// [`extract_patch`] cut exactly at the corners of `rect`: no corner is taken to a knot near it,
+/// so no other knot moves. A corner beside a knot leaves a narrow patch there, or none.
+///
+/// The cut is made at parameters 2^40 times as large, where the snap of [`extract_patch`] reaches
+/// 1e-20 of the surface's own. A power of two changes no digit of a knot or of a ratio of knots'
+/// differences, so where no corner lies beside a knot this is [`extract_patch`] bit for bit.
+///
+/// # Errors
+///
+/// Those of [`extract_patch`].
+pub fn extract_patch_unsnapped(sur: &Surface, rect: Rectangle) -> Result<Surface> {
+    const SCALE: f64 = 1_099_511_627_776.0; // 2^40
+    let scale = |s: &mut Surface, by: f64| {
+        for knot in s.u_knots_mut() {
+            *knot *= by;
+        }
+        for knot in s.v_knots_mut() {
+            *knot *= by;
+        }
+    };
+    let mut large = sur.clone();
+    scale(&mut large, SCALE);
+    let rect = Rectangle {
+        ul: rect.ul * SCALE,
+        ur: rect.ur * SCALE,
+        vb: rect.vb * SCALE,
+        vt: rect.vt * SCALE,
+    };
+    let mut patch = extract_patch(&large, rect)?;
+    scale(&mut patch, 1.0 / SCALE);
+    Ok(patch)
+}
+
 /// Extracts the patch `rect` (`[ul, ur] x [vb, vt]`) of `sur` by knot insertion
 /// (`N_SrfExtractPatch`, whose four corner parameters are the fields of `rect`). Corner parameters within `1e-8` of an existing knot are
 /// first snapped to it; the result is then reparametrised back to the requested
@@ -1647,6 +1680,36 @@ mod tests {
             insert_knots(&s, &[], Direction::U),
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Input))
         ));
+    }
+
+    /// Cut just inside its first knot, a patch keeps its inner knots and is the surface still;
+    /// where no corner is beside a knot, the two cuts are one.
+    #[test]
+    fn a_patch_cut_beside_a_knot_keeps_the_other_knots() {
+        let s = sample();
+        let near = Rectangle::new(5e-10, 1.0, 0.0, 1.0);
+        let inner = |s: &Surface| s.u_knots()[4];
+        assert_ne!(inner(&extract_patch(&s, near).unwrap()), 0.4);
+        let part = extract_patch_unsnapped(&s, near).unwrap();
+        assert_eq!(
+            part.u_knots(),
+            [&[5e-10; 4][..], &[0.4], &[1.0; 4]].concat()
+        );
+        // the net's first point is the surface's at the cut: to first order, 5e-10 along S_u,
+        // 3 / 0.4 of the first leg
+        let (a, b) = (s.cpt(0, 0).unwrap(), s.cpt(1, 0).unwrap());
+        let at = part.cpt(0, 0).unwrap();
+        assert!((at.x - (a.x + 5e-10 * 7.5 * (b.x - a.x))).abs() < 1e-15);
+        assert!((at.z - (a.z + 5e-10 * 7.5 * (b.z - a.z))).abs() < 1e-15);
+
+        let away = Rectangle::new(0.2, 0.8, 0.1, 0.9);
+        let (one, two) = (extract_patch(&s, away), extract_patch_unsnapped(&s, away));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_eq!(
+            (one.u_knots(), one.v_knots()),
+            (two.u_knots(), two.v_knots())
+        );
+        assert_eq!(one.cpts(), two.cpts());
     }
 
     #[test]
