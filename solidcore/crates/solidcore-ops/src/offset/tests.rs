@@ -23334,8 +23334,13 @@ fn smooth_drafted_and_bulging_walls_of_a_shell_move_together_to_the_thicker_shel
         })
         .to_vec()
     };
-    for draft in [15.0_f64, -15.0] {
-        moves_to_the_thicker_shell(&[1.0, -1.0, 0.2], || {
+    // (into the cavity by a little, the walls grow at the floor or the rim; out of it they are cut)
+    for (draft, distances) in [
+        (15.0_f64, [0.2, -1.0]),
+        (-15.0, [1.0, -0.2]),
+        (2.0, [1.0, 0.2]),
+    ] {
+        moves_to_the_thicker_shell(&distances, || {
             crate::sweep::extrude(
                 &section(1.0, 0.0),
                 [0.0, 0.0, 1.0],
@@ -23347,7 +23352,7 @@ fn smooth_drafted_and_bulging_walls_of_a_shell_move_together_to_the_thicker_shel
             .unwrap()
         });
     }
-    moves_to_the_thicker_shell(&[1.0, -1.0, 0.2], || {
+    moves_to_the_thicker_shell(&[1.0, 0.2], || {
         let sections = [section(0.7, 0.0), section(0.95, 10.0), section(1.0, 20.0)];
         crate::sweep::loft(&sections, 2, true).unwrap()
     });
