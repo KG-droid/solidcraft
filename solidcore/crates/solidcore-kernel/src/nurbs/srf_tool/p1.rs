@@ -1328,15 +1328,16 @@ pub(crate) fn snap(x: &mut f64, knots: &[f64], k: isize) -> bool {
 /// [`extract_patch`] cut exactly at the corners of `rect`: no corner is taken to a knot near it,
 /// so no other knot moves. A corner beside a knot leaves a narrow patch there, or none.
 ///
-/// The cut is made at parameters 2^40 times as large, where the snap of [`extract_patch`] reaches
-/// 1e-20 of the surface's own. A power of two changes no digit of a knot or of a ratio of knots'
+/// The cut is made at parameters 2^80 times as large, where the snap of [`extract_patch`] reaches
+/// 1e-32 of the surface's own: under the spacing of the numbers from 1e-16 up, so a corner is
+/// taken to a knot only where it is that knot. A power of two changes no digit of a knot or of a ratio of knots'
 /// differences, so where no corner lies beside a knot this is [`extract_patch`] bit for bit.
 ///
 /// # Errors
 ///
 /// Those of [`extract_patch`].
 pub fn extract_patch_unsnapped(sur: &Surface, rect: Rectangle) -> Result<Surface> {
-    const SCALE: f64 = 1_099_511_627_776.0; // 2^40
+    const SCALE: f64 = 1_208_925_819_614_629_174_706_176.0; // 2^80
     let scale = |s: &mut Surface, by: f64| {
         for knot in s.u_knots_mut() {
             *knot *= by;
@@ -1701,6 +1702,17 @@ mod tests {
         let at = part.cpt(0, 0).unwrap();
         assert!((at.x - (a.x + 5e-10 * 7.5 * (b.x - a.x))).abs() < 1e-15);
         assert!((at.z - (a.z + 5e-10 * 7.5 * (b.z - a.z))).abs() < 1e-15);
+
+        // beside a knot by the last digit only, where the cut that snaps moves the others too
+        let mut small = sample();
+        for knot in small.u_knots_mut().iter_mut().take(4) {
+            *knot = -1e-5;
+        }
+        let next = f64::from_bits((-1e-5_f64).to_bits() - 1);
+        let last = Rectangle::new(next, 1.0, 0.0, 1.0);
+        let part = extract_patch_unsnapped(&small, last).unwrap();
+        assert_eq!(part.u_knots()[3], next);
+        assert_eq!(inner(&part), 0.4);
 
         let away = Rectangle::new(0.2, 0.8, 0.1, 0.9);
         let (one, two) = (extract_patch(&s, away), extract_patch_unsnapped(&s, away));
