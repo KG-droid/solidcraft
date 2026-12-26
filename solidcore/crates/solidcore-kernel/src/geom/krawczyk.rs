@@ -467,6 +467,51 @@ pub fn inverse_of_columns4(j: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     inv.iter().flatten().all(|x| x.is_finite()).then_some(inv)
 }
 
+/// The inverse (rows) of an N × N matrix given by columns, by Gauss-Jordan elimination with
+/// the largest pivot of each column: a preconditioner, whose rounding costs a proof nothing
+/// but width ([`krawczyk`]). `None` where a column has no pivot.
+pub fn inverse_of_columns<const N: usize>(j: &[[f64; N]; N]) -> Option<[[f64; N]; N]> {
+    // each row of the matrix beside the same row of the inverse being made
+    let mut rows: [([f64; N], [f64; N]); N] = core::array::from_fn(|r| {
+        (
+            core::array::from_fn(|c| j.get(c).and_then(|col| col.get(r)).copied().unwrap_or(0.0)),
+            core::array::from_fn(|c| if c == r { 1.0 } else { 0.0 }),
+        )
+    });
+    for at in 0..N {
+        let size = |row: &([f64; N], [f64; N])| row.0.get(at).map_or(0.0, |x| x.abs());
+        let (pivot, _) = rows
+            .iter()
+            .enumerate()
+            .skip(at)
+            .max_by(|(_, a), (_, b)| size(a).total_cmp(&size(b)))?;
+        rows.swap(at, pivot);
+        let (mut row, mut unit) = *rows.get(at)?;
+        let by = *row.get(at)?;
+        if !(by.is_finite() && by != 0.0) {
+            return None;
+        }
+        for x in row.iter_mut().chain(&mut unit) {
+            *x /= by;
+        }
+        for (i, (other, made)) in rows.iter_mut().enumerate() {
+            if i == at {
+                (*other, *made) = (row, unit);
+                continue;
+            }
+            let times = other.get(at).copied().unwrap_or(0.0);
+            for (x, y) in other.iter_mut().zip(&row) {
+                *x -= times * y;
+            }
+            for (x, y) in made.iter_mut().zip(&unit) {
+                *x -= times * y;
+            }
+        }
+    }
+    let inv = rows.map(|(_, made)| made);
+    inv.iter().flatten().all(|x| x.is_finite()).then_some(inv)
+}
+
 /// The inverse (rows) of a 2 × 2 matrix given by columns.
 pub fn inverse_of_columns2(j: &[[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
     let [[a, c], [b, d]] = *j;
@@ -533,6 +578,17 @@ mod tests {
         let [x, t] = krawczyk(mid, c, &f, &j).unwrap().unwrap();
         assert!(x.lo * x.lo < 2.0 && 2.0 < x.hi * x.hi, "{x:?}");
         assert!(t.lo < 3.0 && 3.0 < t.hi, "{t:?}");
+    }
+
+    #[test]
+    fn an_inverse_by_elimination_is_the_matrixs_own() {
+        // [[0, 2, 0], [1, 0, 0], [3, 0, 4]] (its columns below) needs its rows swapped; its
+        // inverse by hand: [[0, 1, 0], [1/2, 0, 0], [0, -3/4, 1/4]]
+        let columns = [[0.0, 1.0, 3.0], [2.0, 0.0, 0.0], [0.0, 0.0, 4.0]];
+        let inverse = [[0.0, 1.0, 0.0], [0.5, 0.0, 0.0], [0.0, -0.75, 0.25]];
+        assert_eq!(inverse_of_columns(&columns), Some(inverse));
+        // two equal columns
+        assert_eq!(inverse_of_columns(&[[1.0, 2.0], [1.0, 2.0]]), None);
     }
 
     #[test]

@@ -6285,7 +6285,7 @@ struct Corner {
 /// there moves, every face there must be of a class (`class_of`), and the meetings of the
 /// face's surface with every two others (three planes; two planes and a quadric or a net; a
 /// plane, a quadric and a net; a plane and two nets; a quadric and two nets that share a
-/// boundary row; two quadrics and a net, nowhere for
+/// boundary row; three nets; two quadrics and a net, nowhere for
 /// one or parallel quadrics; a plane and two quadrics, on a kept
 /// straight edge where present and its third's new surface a plane, nowhere for parallel
 /// quadrics, on the radical plane of two
@@ -6562,7 +6562,7 @@ fn corner(
                             normal: x.raw,
                         };
                         let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
-                        touching_corner(b, at, p, &faces, (m, n), &plane)?
+                        touching_corner(b, at, p, &faces, (m, n), net::Third::Implicit(&plane))?
                     };
                     Some(meeting.ok_or_else(refuse)?)
                 }
@@ -6576,8 +6576,32 @@ fn corner(
                         joined
                     } else {
                         let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
-                        touching_corner(b, at, p, &faces, (m, n), q)?
+                        touching_corner(b, at, p, &faces, (m, n), net::Third::Implicit(q))?
                     };
+                    Some(meeting.ok_or_else(refuse)?)
+                }
+                // three nets (two walls of a shell under a lip's, whose walls meet theirs at
+                // a crease): where the three cross, or, for two of them that touch along
+                // their edge, where that edge carried on crosses the third
+                (&[], [], [l, m, n]) => {
+                    let mut meeting = net::three_nets_meet(l, m, n, p)?;
+                    if meeting.is_none() {
+                        let faces = net_faces([at.own, Some(*fc), Some(*fd)], three);
+                        let &[f, g, h] = faces.as_slice() else {
+                            return Err(refuse());
+                        };
+                        for (pair, nets, third) in [
+                            ([f, g], (*l, *m), n),
+                            ([f, h], (*l, *n), m),
+                            ([g, h], (*m, *n), l),
+                        ] {
+                            let third = net::Third::Net(third);
+                            meeting = touching_corner(b, at, p, &pair, nets, third)?;
+                            if meeting.is_some() {
+                                break;
+                            }
+                        }
+                    }
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one
@@ -6789,7 +6813,7 @@ fn touching_corner(
     p: Vec3,
     faces: &[FaceId],
     (m, n): (&net::Net, &net::Net),
-    q: &Implicit,
+    q: net::Third,
 ) -> Result<Option<f64>> {
     let [f, g] = faces else {
         return Ok(None);

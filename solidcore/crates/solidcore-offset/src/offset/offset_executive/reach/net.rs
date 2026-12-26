@@ -68,8 +68,8 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::krawczyk::{
-    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk, newton, Linearised,
-    NEWTON_STEPS,
+    inverse_of_columns, inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk,
+    newton, Linearised, NEWTON_STEPS,
 };
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
@@ -2880,6 +2880,88 @@ pub(super) fn plane_and_nets_meet(
         .map(|jet| length_bound(sub(jet.p, point(p)))))
 }
 
+/// Where the nets `a`, `b` and `c` cross at one point, near the vertex `p` (two walls and the
+/// wall above them, a lip's): an upper bound on the distance from `p` of a meeting proved by
+/// Krawczyk's test on `A(ua, va) − B(ub, vb) = 0`, `A(ua, va) − C(uc, vc) = 0` (module docs),
+/// or `None`. Newton starts from the vertex's parameters on each net ([`Net::foot`]).
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn three_nets_meet(a: &Net, b: &Net, c: &Net, p: Vec3) -> Result<Option<f64>> {
+    let at = |y: [f64; 6]| -> Result<Linearised<6>> {
+        let [ua, va, ub, vb, uc, vc] = y;
+        let (Some((pa, au, av)), Some((pb, bu, bv)), Some((pc, cu, cv))) =
+            (a.at(ua, va)?, b.at(ub, vb)?, c.at(uc, vc)?)
+        else {
+            return Ok(None);
+        };
+        let (d, e) = (pa - pb, pa - pc);
+        let col = |s: Vec3, t: Vec3| [s.x, s.y, s.z, t.x, t.y, t.z];
+        let minus = |s: Vec3| Vec3::ZERO - s;
+        Ok(Some((
+            col(d, e),
+            [
+                col(au, au),
+                col(av, av),
+                col(minus(bu), Vec3::ZERO),
+                col(minus(bv), Vec3::ZERO),
+                col(Vec3::ZERO, minus(cu)),
+                col(Vec3::ZERO, minus(cv)),
+            ],
+        )))
+    };
+    let (Some([ua, va]), Some([ub, vb]), Some([uc, vc])) =
+        (a.foot(p, None)?, b.foot(p, None)?, c.foot(p, None)?)
+    else {
+        return Ok(None);
+    };
+    let Some(root) = newton([ua, va, ub, vb, uc, vc], &at, &inverse_of_columns)? else {
+        return Ok(None);
+    };
+    let Some((_, j)) = at(root)? else {
+        return Ok(None);
+    };
+    let Some(inverse) = inverse_of_columns(&j) else {
+        return Ok(None);
+    };
+    let jets = |[ua, va, ub, vb, uc, vc]: [Ivl; 6]| -> Result<Option<[Jet; 3]>> {
+        let (Some(ja), Some(jb), Some(jc)) = (
+            a.jet_near(ua, va, p)?,
+            b.jet_near(ub, vb, p)?,
+            c.jet_near(uc, vc, p)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some([ja, jb, jc]))
+    };
+    let col = |[x, y, z]: I3, [l, m, n]: I3| [x, y, z, l, m, n];
+    let value = |y: [Ivl; 6]| -> Result<Option<[Ivl; 6]>> {
+        Ok(jets(y)?.map(|[ja, jb, jc]| col(sub(ja.p, jb.p), sub(ja.p, jc.p))))
+    };
+    let jacobian = |y: [Ivl; 6]| -> Result<Option<[[Ivl; 6]; 6]>> {
+        let (zero, minus) = ([Ivl::from(0.0); 3], Ivl::from(-1.0));
+        Ok(jets(y)?.map(|[ja, jb, jc]| {
+            [
+                col(ja.su, ja.su),
+                col(ja.sv, ja.sv),
+                col(scale(jb.su, minus), zero),
+                col(scale(jb.sv, minus), zero),
+                col(zero, scale(jc.su, minus)),
+                col(zero, scale(jc.sv, minus)),
+            ]
+        }))
+    };
+    let Some([ua, va, ub, vb, uc, vc]) = krawczyk(root, inverse, &value, &jacobian)? else {
+        return Ok(None);
+    };
+    if b.jet_as_built(ub, vb, p)?.is_none() || c.jet_as_built(uc, vc, p)?.is_none() {
+        return Ok(None);
+    }
+    Ok(a.jet_as_built(ua, va, p)?
+        .map(|jet| length_bound(sub(jet.p, point(p)))))
+}
+
 /// Where the plane `(origin, normal)`, the quadric `q` and the net meet, near the vertex
 /// `p`: an upper bound on the distance from `p` of a meeting proved by Krawczyk's test on
 /// `normal · (N(u, v) − origin) = 0`, `F(N(u, v)) = 0` (`F` the quadric's implicit
@@ -3789,15 +3871,149 @@ pub(super) fn section_nets_touch(
     Ok(upper.is_finite().then_some((upper, lower)))
 }
 
+/// The third surface at a corner where two nets touch ([`touching_nets_meet`]).
+#[derive(Clone, Copy)]
+pub(super) enum Third<'a> {
+    /// A plane or a quadric, by its equation.
+    Implicit(&'a Implicit),
+    /// Another net (a lip's wall above the two).
+    Net(&'a Net),
+}
+
+/// A straight path of a net's parameters, `w(s) = w_0 + ẇ s` ([`touching_nets_meet`]).
+#[derive(Clone, Copy)]
+struct Path<'a> {
+    net: &'a Net,
+    from: [f64; 2],
+    rate: [f64; 2],
+}
+
+impl Path<'_> {
+    /// The parameters over `s`.
+    fn over(&self, s: Ivl) -> (Ivl, Ivl) {
+        let ([u0, v0], [ru, rv]) = (self.from.map(Ivl::from), self.rate.map(Ivl::from));
+        (u0 + ru * s, v0 + rv * s)
+    }
+
+    /// The point at `s` and its rate, as numbers.
+    fn at(&self, s: f64) -> Result<Option<(Vec3, Vec3)>> {
+        let ([u0, v0], [ru, rv]) = (self.from, self.rate);
+        Ok(self
+            .net
+            .at(u0 + ru * s, v0 + rv * s)?
+            .map(|(x, su, sv)| (x, su * ru + sv * rv)))
+    }
+
+    /// The point over `s` and its rate, enclosed about `p`.
+    fn jet(&self, s: Ivl, p: Vec3) -> Result<Option<(I3, I3)>> {
+        let ((u, v), [ru, rv]) = (self.over(s), self.rate.map(Ivl::from));
+        Ok(self
+            .net
+            .jet_near(u, v, p)?
+            .map(|g| (g.p, add(scale(g.su, ru), scale(g.sv, rv)))))
+    }
+
+    /// Where the path crosses the plane or quadric `q`: a root in `s` alone, proved by
+    /// Krawczyk's test.
+    fn meets_implicit(&self, q: &Implicit, p: Vec3) -> Result<Option<Ivl>> {
+        // the surface's equation and its gradient
+        let third = |x: I3| match *q {
+            Implicit::Plane { origin, normal } => {
+                let n = point(normal);
+                Some((dot(n, sub(x, point(origin))), n))
+            }
+            _ => quadric_value_and_gradient(q, x),
+        };
+        let at = |[s]: [f64; 1]| -> Result<Linearised<1>> {
+            Ok(self.at(s)?.and_then(|(x, rate)| {
+                third(point(x)).map(|(f, g)| ([f.mid()], [[middle(g).dot(rate)]]))
+            }))
+        };
+        let inverse = |j: &[[f64; 1]; 1]| {
+            let [[a]] = *j;
+            (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
+        };
+        let Some(root) = newton([0.0], &at, &inverse)? else {
+            return Ok(None);
+        };
+        let Some((_, j)) = at(root)? else {
+            return Ok(None);
+        };
+        let Some(c) = inverse(&j) else {
+            return Ok(None);
+        };
+        let value = |[s]: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
+            Ok(self
+                .jet(s, p)?
+                .and_then(|(x, _)| third(x))
+                .map(|(f, _)| [f]))
+        };
+        let jacobian = |[s]: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
+            Ok(self
+                .jet(s, p)?
+                .and_then(|(x, rate)| third(x).map(|(_, gradient)| [[dot(gradient, rate)]])))
+        };
+        Ok(krawczyk(root, c, &value, &jacobian)?.map(|[s]| s))
+    }
+
+    /// Where the path crosses the net `n`, on it as built: a root of `A(w(s)) − N(u, v) = 0`,
+    /// proved by Krawczyk's test, Newton started from the vertex's parameters on `n`.
+    fn meets_net(&self, n: &Net, p: Vec3) -> Result<Option<Ivl>> {
+        let at = |[s, u, v]: [f64; 3]| -> Result<Linearised<3>> {
+            let (Some((x, rate)), Some((y, nu, nv))) = (self.at(s)?, n.at(u, v)?) else {
+                return Ok(None);
+            };
+            let d = x - y;
+            Ok(Some((
+                [d.x, d.y, d.z],
+                [
+                    [rate.x, rate.y, rate.z],
+                    [-nu.x, -nu.y, -nu.z],
+                    [-nv.x, -nv.y, -nv.z],
+                ],
+            )))
+        };
+        let Some([u, v]) = n.foot(p, None)? else {
+            return Ok(None);
+        };
+        let Some(root) = newton([0.0, u, v], &at, &inverse_of_columns3)? else {
+            return Ok(None);
+        };
+        let Some((_, j)) = at(root)? else {
+            return Ok(None);
+        };
+        let Some(c) = inverse_of_columns3(&j) else {
+            return Ok(None);
+        };
+        let value = |[s, u, v]: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
+            Ok(self
+                .jet(s, p)?
+                .zip(n.jet_near(u, v, p)?)
+                .map(|((x, _), g)| sub(x, g.p)))
+        };
+        let jacobian = |[s, u, v]: [Ivl; 3]| -> Result<Option<[[Ivl; 3]; 3]>> {
+            let minus = Ivl::from(-1.0);
+            Ok(self
+                .jet(s, p)?
+                .zip(n.jet_near(u, v, p)?)
+                .map(|((_, rate), g)| [rate, scale(g.su, minus), scale(g.sv, minus)]))
+        };
+        let Some([s, u, v]) = krawczyk(root, c, &value, &jacobian)? else {
+            return Ok(None);
+        };
+        Ok(n.jet_as_built(u, v, p)?.map(|_| s))
+    }
+}
+
 /// Where the nets `a` and `b`, tangent along an edge that ends at the vertex `p` in the
-/// direction `along`, meet the third surface `q` (a plane or a quadric) there: an upper bound
-/// on the distance from `p` of a point proved to be on `a` and `q` and, within `tolerance`, on
-/// `b`, where the tangent planes of `a` and `b` are within `tangent_sine`; or `None`. The three
-/// have no isolated root in the two nets' four parameters for Krawczyk's test to hold
-/// ([`plane_and_nets_meet`]), as along the edge ([`section_nets_touch`]). So `a` is followed
-/// along the path of its parameters that carries the edge on ([`Net::normal_foot`]), whose
-/// crossing with `q` is a root in one unknown, proved by Krawczyk's test; and `b` holds that
-/// point within `tolerance` where its normal line through it does.
+/// direction `along`, meet the third surface `q` there: an upper bound on the distance from
+/// `p` of a point proved to be on `a` and `q` and, within `tolerance`, on `b`, where the
+/// tangent planes of `a` and `b` are within `tangent_sine`; or `None`. The three have no
+/// isolated root in the two nets' four parameters for Krawczyk's test to hold
+/// ([`plane_and_nets_meet`], [`three_nets_meet`]), as along the edge ([`section_nets_touch`]).
+/// So `a` is followed along the path of its parameters that carries the edge on
+/// ([`Net::normal_foot`]), whose crossing with `q` is an isolated root, proved by Krawczyk's
+/// test; and `b` holds that point within `tolerance` where its normal line through it does.
 ///
 /// # Errors
 ///
@@ -3805,74 +4021,40 @@ pub(super) fn section_nets_touch(
 pub(super) fn touching_nets_meet(
     a: &Net,
     b: &Net,
-    q: &Implicit,
+    q: Third,
     p: Vec3,
     along: Vec3,
     tangent_sine: f64,
     tolerance: f64,
 ) -> Result<Option<f64>> {
-    // the third surface's equation and its gradient
-    let third = |x: I3| match *q {
-        Implicit::Plane { origin, normal } => {
-            let n = point(normal);
-            Some((dot(n, sub(x, point(origin))), n))
-        }
-        _ => quadric_value_and_gradient(q, x),
-    };
     let Some(foot) = a.normal_foot(p, along, None, tolerance)? else {
         return Ok(None);
     };
-    let ([u0, v0], [ru, rv]) = (foot.uv, foot.rate);
-    let path = |s: Ivl| {
-        (
-            Ivl::from(u0) + Ivl::from(ru) * s,
-            Ivl::from(v0) + Ivl::from(rv) * s,
-        )
+    let path = Path {
+        net: a,
+        from: foot.uv,
+        rate: foot.rate,
     };
-    let at = |[s]: [f64; 1]| -> Result<Linearised<1>> {
-        let Some((x, su, sv)) = a.at(u0 + ru * s, v0 + rv * s)? else {
-            return Ok(None);
-        };
-        let rate = su * ru + sv * rv;
-        Ok(third(point(x)).map(|(f, g)| ([f.mid()], [[middle(g).dot(rate)]])))
+    let crossing = match q {
+        Third::Implicit(q) => path.meets_implicit(q, p)?,
+        Third::Net(n) => path.meets_net(n, p)?,
     };
-    let inverse = |j: &[[f64; 1]; 1]| {
-        let [[a]] = *j;
-        (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
-    };
-    let Some(root) = newton([0.0], &at, &inverse)? else {
+    let Some(s) = crossing else {
         return Ok(None);
     };
-    let Some((_, j)) = at(root)? else {
-        return Ok(None);
-    };
-    let Some(c) = inverse(&j) else {
-        return Ok(None);
-    };
-    let value = |[s]: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
-        let (u, v) = path(s);
-        Ok(a.jet_near(u, v, p)?
-            .and_then(|g| third(g.p))
-            .map(|(f, _)| [f]))
-    };
-    let jacobian = |[s]: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
-        let (u, v) = path(s);
-        Ok(a.jet_near(u, v, p)?.and_then(|g| {
-            let rate = add(scale(g.su, Ivl::from(ru)), scale(g.sv, Ivl::from(rv)));
-            third(g.p).map(|(_, gradient)| [[dot(gradient, rate)]])
-        }))
-    };
-    let Some([s]) = krawczyk(root, c, &value, &jacobian)? else {
-        return Ok(None);
-    };
-    let (u, v) = path(s);
+    let (u, v) = path.over(s);
     let Some(parts_a) = a.jets_as_built(u, v, a.centred(p))? else {
         return Ok(None);
     };
     let Some(on_a) = parts_a.iter().copied().reduce(Jet::hull) else {
         return Ok(None);
     };
-    if !(matches!(q, Implicit::Plane { .. }) || super::quadric::on_nappe(q, on_a.p)) {
+    // a quadric's own nappe: a cone's squared equation holds on both
+    let on_q = match q {
+        Third::Implicit(Implicit::Plane { .. }) | Third::Net(_) => true,
+        Third::Implicit(q) => super::quadric::on_nappe(q, on_a.p),
+    };
+    if !on_q {
         return Ok(None);
     }
     let Some(foot) = b.normal_foot(middle(on_a.p), along, None, tolerance)? else {
@@ -4459,7 +4641,8 @@ mod tests {
     /// Two strips of the plane z = 0 lie over each other about the line y = 0, x in [9, 11],
     /// where the edge between them runs: neither ends there. Moved 0.5 off that plane they touch
     /// all along the line moved with them, 0.5 from the edge; continued past its end (11, 0, 0),
-    /// that line meets the cylinder r 12 about z, and the plane x = 12, `sqrt(1 + 0.25)` from it.
+    /// that line meets the cylinder r 12 about z, and the plane x = 12 (as a plane and as a net),
+    /// `sqrt(1 + 0.25)` from it.
     /// One moved alone, the two moved unlike, or turned to each other by more than the sine
     /// allowed: nothing is proved.
     #[test]
@@ -4520,9 +4703,15 @@ mod tests {
             origin: Vec3::new(12.0, 0.0, 0.0),
             normal: Vec3::X,
         };
-        for q in [cylinder, plane] {
+        // the same plane as a net of its own, a wall past the edge's end
+        let wall = net(&k, &plane_net_at_x(12.0));
+        for q in [
+            Third::Implicit(&cylinder),
+            Third::Implicit(&plane),
+            Third::Net(&wall),
+        ] {
             let meets = |a: &Net, b: &Net| {
-                touching_nets_meet(a, b, &q, end, Vec3::X, sine, tolerance).unwrap()
+                touching_nets_meet(a, b, q, end, Vec3::X, sine, tolerance).unwrap()
             };
             let reach = meets(&moved(&a, 0.5), &moved(&b, 0.5)).unwrap();
             assert!((reach - sqrt(1.25)).abs() < 1e-9, "{reach}");
@@ -4861,8 +5050,8 @@ mod tests {
         );
     }
 
-    /// The plane z = 2, the quarter cylinder and the plane x = 1 as a net meet at
-    /// (1, √3, 2); and the plane x = 1 with the cylinder and the sphere about (0, 0, 1.5) of
+    /// The plane z = 2 (as a plane and as a net), the quarter cylinder and the plane x = 1 as
+    /// a net meet at (1, √3, 2); and the plane x = 1 with the cylinder and the sphere about (0, 0, 1.5) of
     /// radius √5 at (1, √3, 2.5). Each bound holds the distance from `p` within rounding.
     #[test]
     fn a_plane_meets_two_nets_and_a_net_and_a_quadric_where_the_closed_forms_say() {
@@ -4874,6 +5063,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(found >= want && found <= want + 1e-9, "{found} vs {want}");
+        // the plane z = 2 as a net too; three nets, two of them one plane, meet in no one point
+        let row = |x: f64| [-5.0, 5.0].map(|y| CPoint::new(x, y, 2.0, NOW)).to_vec();
+        let ends = || vec![0.0, 0.0, 1.0, 1.0];
+        let level = Patch::new(vec![row(-5.0), row(5.0)], 1, 1, ends(), ends()).unwrap();
+        let level = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&level)));
+        let found = three_nets_meet(&a, &b, &level, p).unwrap().unwrap();
+        assert!(found >= want && found <= want + 1e-9, "{found} vs {want}");
+        assert_eq!(three_nets_meet(&a, &b, &b, p).unwrap(), None);
         let sphere = Implicit::Sphere {
             centre: Vec3::new(0.0, 0.0, 1.5),
             radius: 5.0_f64.sqrt(),

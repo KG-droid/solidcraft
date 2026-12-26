@@ -1467,6 +1467,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn meeting_reach(&self, face: Handle) -> Result<Option<f64>> {
+        Ok(match face.object {
+            Object::Topology(Arena::Offset, EntityRef::Face(f)) if self.is_local_operation() => {
+                Some(self.inner.offset_extension_margin(f))
+            }
+            _ => None,
+        })
+    }
+
     fn moves_face_surface(&self, face: Handle) -> bool {
         match face.object {
             Object::Topology(Arena::Original, EntityRef::Face(f)) => {
