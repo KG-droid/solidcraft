@@ -9053,6 +9053,16 @@ impl OffsetGeometryCreation {
     /// interval; the three curves are trimmed to it and become the offset edge uses'
     /// geometry (`ReplaceEdgeCurves`).
     ///
+    /// Not upstream: in a local operation the lifted edge may drop too far from the other
+    /// surface ([`OffsetFailure::LooseTangentEdge`]), or not at all, the copy of the original UV
+    /// curve in its place ending short of the new edge. It is then extended once more, only as
+    /// far as its faces' new surfaces are proved to meet their neighbours'
+    /// ([`OffsetExecutive::meeting_reach`]), which is where it can end, and held to the same
+    /// checks. The whole surface may run on far past that, to where it bends tighter than it was
+    /// moved and folds over itself (a dome's wall far below the floor the face ends on): the drop
+    /// lands on the wrong sheet there, or its trace stalls. Where that fails too, the first
+    /// failure stands. (Nothing of the edge is replaced before either.)
+    ///
     /// # Errors
     ///
     /// `SM_ERR` when no trim interval is found or the second UV curve is missing;
@@ -9074,7 +9084,58 @@ impl OffsetGeometryCreation {
         other_offset_edgeuse: Option<O>,
         mark: MarkType,
     ) -> Result<()> {
+        let extend = |brep: &mut _, executive: &mut _, reach, undropped: &mut bool| {
+            self.extend_trim_edges_within(
+                k,
+                brep,
+                executive,
+                [Some(edgeuse), other_edgeuse],
+                [offset_edgeuse, other_offset_edgeuse],
+                mark,
+                reach,
+                undropped,
+            )
+        };
+        let mut undropped = false;
+        match extend(brep, executive, None, &mut undropped) {
+            Err(first) if undropped || is_loose_tangent_edge(&first) => {
+                let mut reach: Option<f64> = None;
+                for off in [offset_edgeuse, other_offset_edgeuse].into_iter().flatten() {
+                    if let Some(face) = brep.edgeuse_face(off)? {
+                        if let Some(margin) = executive.meeting_reach(face)? {
+                            reach = Some(reach.map_or(margin, |r| r.max(margin)));
+                        }
+                    }
+                }
+                match reach {
+                    Some(reach) => {
+                        ignore_soft(extend(brep, executive, Some(reach), &mut false))?.ok_or(first)
+                    }
+                    None => Err(first),
+                }
+            }
+            extended => extended,
+        }
+    }
+
+    /// [`Self::extend_trim_edges`] of the edge uses `[edgeuse, other_edgeuse]` and their offset
+    /// ones, the edge extended over its whole new surface or, with a `reach`, only
+    /// [`within_reach`] of its old ends. `undropped`: set where it fails for the lifted edge's
+    /// drop onto the other surface: it gave no curve, and the copy in its place ends short.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn extend_trim_edges_within<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        [edgeuse, other_edgeuse]: [Option<O>; 2],
+        [offset_edgeuse, other_offset_edgeuse]: [Option<O>; 2],
+        mark: MarkType,
+        reach: Option<f64>,
+        undropped: &mut bool,
+    ) -> Result<()> {
         // locals
+        let edgeuse = edgeuse.ok_or(dangling("null edge use"))?;
         let mut uv_curve = brep
             .edgeuse_uv_trim_curve(edgeuse)?
             .ok_or(dangling("edge use without UV trim curve"))?;
@@ -9232,19 +9293,6 @@ impl OffsetGeometryCreation {
             ivl.evaluate(0.5),
             &ext_domain,
         )?;
-        // Not upstream: in a local operation the edge is carried on no farther than its faces'
-        // new surfaces are proved to meet their neighbours', which is where it can end. The
-        // whole surface may run on far past that, to where it bends tighter than it was moved
-        // and folds over itself (a dome's wall far below the floor the face ends on): the edge
-        // dropped onto the other face lands on the wrong sheet there.
-        let mut reach: Option<f64> = None;
-        for off in [offset_edgeuse, other_offset_edgeuse].into_iter().flatten() {
-            if let Some(face) = brep.edgeuse_face(off)? {
-                if let Some(margin) = executive.meeting_reach(face)? {
-                    reach = Some(reach.map_or(margin, |r| r.max(margin)));
-                }
-            }
-        }
         let trim_extended = match reach {
             Some(reach) => within_reach(
                 k,
@@ -9555,6 +9603,8 @@ impl OffsetGeometryCreation {
         if let Some(other) = other_uv_h {
             curves_to_trim.push(curve_of(brep, other)?);
         }
+        // (until the three are cut)
+        *undropped = extended == Some(true);
         let ti = crate::surface::surface::exact_pieces::common_trim_interval(
             k,
             &curves_to_trim,
@@ -9571,6 +9621,7 @@ impl OffsetGeometryCreation {
                 .ok_or(dangling("curve handle cannot be resolved"))?;
             crate::surface::surface::exact_pieces::trim_unsnapped(k, c, ti, OP_EXTEND)?;
         }
+        *undropped = false;
 
         let lifted_copy = curve_of(brep, lifted_h)?.copy(k)?;
         let lifted_copy_h = store_curve(brep, lifted_copy)?;

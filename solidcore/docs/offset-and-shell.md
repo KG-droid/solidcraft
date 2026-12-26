@@ -527,9 +527,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   (`near_edge`, twice the face's reach).
 - **Tangent edges** are not mitred: their faces' offsets are tangent too. `extend_trim_edges`
   carries each face's trim onto its offset, and `trim_extended_edge` ends it where a neighbour's
-  offset cuts it. In a local operation the trim is carried on no farther than twice the faces'
-  reach (`within_reach`): a wall's whole surface can run on to where it bends tighter than it is
-  moved, and folds. At a vertex where those cuts are tangential it ends at the vertex's image
+  offset cuts it. A wall's whole surface can run on to where it bends tighter than it is moved,
+  and folds, and the two offsets part there or the trace between them stalls: in a local operation
+  the trim is then carried on once more, no farther than twice the faces' reach (`within_reach`),
+  and held to the same distance. At a vertex where those cuts are tangential it ends at the vertex's image
   V + d n(V) instead, where the curve passes nearest it: at a lamina edge's vertex, between two
   faces on one plane, and at a smooth vertex, where every edge is a tangent sector (a round's
   rail meeting the tangent edge between its support and the next round) or a sheet's free edge
