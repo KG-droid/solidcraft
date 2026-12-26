@@ -23355,7 +23355,7 @@ fn smooth_drafted_and_bulging_walls_of_a_shell_move_together_to_the_thicker_shel
                 &section(1.0, 0.0),
                 [0.0, 0.0, 1.0],
                 20.0,
-                draft.to_radians(),
+                draft * (PI / 180.0),
                 crate::sweep::DraftCorner::default(),
                 true,
             )
@@ -23485,10 +23485,12 @@ fn walls_of_a_pointed_dome_move_together_to_their_distance_from_the_outer_walls(
     // from the middle of the cavity out to the moved wall, round the cup and up it, off the rim,
     // the cleft and the point, where the nearest outer point can lie past an edge
     for z in [6.0, 9.0, 12.0] {
-        for degrees in [
-            -60.0_f64, -35.0, -10.0, 15.0, 40.0, 140.0, 165.0, 190.0, 215.0, 240.0,
+        // (a direction by the tangent of half its angle: about -60, -35, -10, 15, 40, 140, 165,
+        // 190, 215 and 240 degrees)
+        for t in [
+            -0.58_f64, -0.32, -0.09, 0.13, 0.36, 2.75, 7.6, -11.4, -3.2, -1.73,
         ] {
-            let (x, y) = (degrees.to_radians().cos(), degrees.to_radians().sin());
+            let (x, y) = ((1.0 - t * t) / (1.0 + t * t), 2.0 * t / (1.0 + t * t));
             let mut r = 0.0;
             let mut p = [0.0, 0.0, z];
             for _ in 0..2000 {
@@ -23499,11 +23501,11 @@ fn walls_of_a_pointed_dome_move_together_to_their_distance_from_the_outer_walls(
                 r += gap;
                 p = [r * x, r * y, z];
             }
-            assert!(nearest(&walls, p) < 1e-6, "{degrees} at {z}: not on a wall");
+            assert!(nearest(&walls, p) < 1e-6, "{x}, {y} at {z}: not on a wall");
             let off = nearest(&outer, p);
             assert!(
                 (off - (3.0 + d)).abs() <= 2.0 * tol,
-                "{degrees} at {z}: {off}"
+                "{x}, {y} at {z}: {off}"
             );
         }
     }
