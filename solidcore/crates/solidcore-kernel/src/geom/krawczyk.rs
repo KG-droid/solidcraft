@@ -485,8 +485,9 @@ pub fn inverse_of_columns<const N: usize>(j: &[[f64; N]; N]) -> Option<[[f64; N]
             .enumerate()
             .skip(at)
             .max_by(|(_, a), (_, b)| size(a).total_cmp(&size(b)))?;
-        rows.swap(at, pivot);
-        let (mut row, mut unit) = *rows.get(at)?;
+        // the pivot's row changes places with the row `at` (which is written below)
+        let (mut row, mut unit) = *rows.get(pivot)?;
+        *rows.get_mut(pivot)? = *rows.get(at)?;
         let by = *row.get(at)?;
         if !(by.is_finite() && by != 0.0) {
             return None;
