@@ -8660,7 +8660,7 @@ mod tests {
         assert!(!passes(&dense), "the dense trim is refused");
         let made = compact_refused_trim(
             &k,
-            &b,
+            &mut b,
             eu,
             CreatedUvTrimCurve {
                 curve: Curve::from(dense),
@@ -8693,7 +8693,7 @@ mod tests {
         // the box's own trim passes the check and is kept to the bit
         let kept = compact_refused_trim(
             &k,
-            &b,
+            &mut b,
             eu,
             CreatedUvTrimCurve {
                 curve: trim.clone(),

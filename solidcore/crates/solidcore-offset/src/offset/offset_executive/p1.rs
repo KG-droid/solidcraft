@@ -1377,17 +1377,28 @@ impl OffsetExecutive {
     /// The margin the surface of offset face `face` is extended by: the reach of the
     /// original face use it was made from.
     pub(super) fn offset_extension_margin(&self, face: FaceId) -> f64 {
-        let reaches: Vec<f64> = self
-            .faceuse_to_faces
+        self.recorded_reach(face)
+            .unwrap_or_else(|| self.body_extension_reach())
+    }
+
+    /// The largest reach recorded for the original face uses offset face `face` was made from.
+    fn recorded_reach(&self, face: FaceId) -> Option<f64> {
+        self.faceuse_to_faces
             .firsts(face)
             .iter()
             .filter_map(|faceuse| self.faceuse_extension_reaches.get(faceuse).copied())
-            .collect();
-        if reaches.is_empty() {
-            self.body_extension_reach()
-        } else {
-            reaches.into_iter().fold(0.0, f64::max)
-        }
+            .reduce(f64::max)
+    }
+
+    /// [`Self::offset_extension_margin`] of offset face `face` in a local operation where it
+    /// bounds how far from the face's edges and corners its new surface meets a neighbour's:
+    /// `None` for a face no reach was recorded for, and in a thread's operation, whose walls
+    /// meet the caps farther along their turns than the margin
+    /// ([`crate::offset::screw_reach::ThreadReach::turns`]).
+    pub(super) fn proved_meeting_reach(&self, face: FaceId) -> Option<f64> {
+        (!self.has_thread_reach())
+            .then(|| self.recorded_reach(face))
+            .flatten()
     }
 
     /// Synchronizes mapped edge ranges, splitting offset edges at the other side's

@@ -1470,7 +1470,7 @@ impl CreatorExecutive<Handle> for Executive<'_> {
     fn meeting_reach(&self, face: Handle) -> Result<Option<f64>> {
         Ok(match face.object {
             Object::Topology(Arena::Offset, EntityRef::Face(f)) if self.is_local_operation() => {
-                Some(self.inner.offset_extension_margin(f))
+                self.inner.proved_meeting_reach(f)
             }
             _ => None,
         })
