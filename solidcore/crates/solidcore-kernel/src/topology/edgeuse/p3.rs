@@ -8599,7 +8599,7 @@ mod tests {
         use crate::geom::assert_array::ObjectKey;
         use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
         let mut k = Kernel::default();
-        let b = crate::primitive::api_primitives::create_box(
+        let mut b = crate::primitive::api_primitives::create_box(
             &mut k,
             Point3::new(0.0, 0.0, 0.0),
             10.0,

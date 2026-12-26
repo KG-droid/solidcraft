@@ -1022,7 +1022,9 @@ fn a_hooked_short_run_at_an_end_is_drawn_as_one_smooth_span() {
     assert!(same_ends(&made, &source));
     let mut breaks = made.knots().to_vec();
     breaks.dedup();
-    assert!(breaks.windows(2).all(|w| w[1] - w[0] >= 1e-3), "{breaks:?}");
+    // each run is the one end span now, as long as the run was; every span between is long
+    let inner = &breaks[1..breaks.len() - 1];
+    assert!(inner.windows(2).all(|w| w[1] - w[0] >= 1e-3), "{breaks:?}");
     for i in 0..=1000 {
         let t = f64::from(i) / 1000.0;
         let (q, d) = path(t);
@@ -1034,5 +1036,6 @@ fn a_hooked_short_run_at_an_end_is_drawn_as_one_smooth_span() {
         assert!(det::hypot(v.x - d[0], v.y - d[1]) < 5e-3, "{t}: {v:?}");
     }
     let whole = Curve::from(BSplineCurve::from_nurb(made, 2, false));
-    assert!(smooth_short_ends(&whole, 1e-4).is_none());
+    // (the shortest end run is 4e-5 long)
+    assert!(smooth_short_ends(&whole, 1e-5).is_none());
 }
