@@ -10014,56 +10014,55 @@ impl OffsetGeometryCreation {
             _ => None,
         };
         let from_ahead = made.is_some();
-        let mut ssi = match made {
-            Some(ssi) => ssi,
-            None => {
-                let whole = mate_intersection(
+        let mut ssi = if let Some(ssi) = made {
+            ssi
+        } else {
+            let whole = mate_intersection(
+                k,
+                &mut OffsetSurfaceSolveContext(brep),
+                [Some(ext_surface1), Some(ext_surface2)],
+                [&s1, other],
+                [&domain1, &domain2],
+                [march_tol, ssi_tol],
+                section,
+            );
+            // Not upstream: the trace runs over the whole of both surfaces, and in a local
+            // operation it can fail far from the edge, where one of them folds over itself
+            // (see `extend_trim_edges`). The new edge is within the faces' reach of the old
+            // one: there, it is looked for once more.
+            let near = match &whole {
+                Err(e) if is_failed_trace(e) => [
+                    near_edge(
+                        k,
+                        brep,
+                        executive,
+                        [offset_edgeuse, edgeuse],
+                        (face1, &s1, &domain1),
+                    )?,
+                    near_edge(
+                        k,
+                        brep,
+                        executive,
+                        [other_offset_edgeuse, other_edgeuse],
+                        (face2, other, &domain2),
+                    )?,
+                ],
+                _ => [None, None],
+            };
+            if near.iter().any(Option::is_some) {
+                let [near1, near2] = near;
+                (domain1, domain2) = (near1.unwrap_or(domain1), near2.unwrap_or(domain2));
+                mate_intersection(
                     k,
                     &mut OffsetSurfaceSolveContext(brep),
                     [Some(ext_surface1), Some(ext_surface2)],
                     [&s1, other],
                     [&domain1, &domain2],
                     [march_tol, ssi_tol],
-                    section,
-                );
-                // Not upstream: the trace runs over the whole of both surfaces, and in a local
-                // operation it can fail far from the edge, where one of them folds over itself
-                // (see `extend_trim_edges`). The new edge is within the faces' reach of the old
-                // one: there, it is looked for once more.
-                let near = match &whole {
-                    Err(e) if is_failed_trace(e) => [
-                        near_edge(
-                            k,
-                            brep,
-                            executive,
-                            [offset_edgeuse, edgeuse],
-                            (face1, &s1, &domain1),
-                        )?,
-                        near_edge(
-                            k,
-                            brep,
-                            executive,
-                            [other_offset_edgeuse, other_edgeuse],
-                            (face2, other, &domain2),
-                        )?,
-                    ],
-                    _ => [None, None],
-                };
-                if near.iter().any(Option::is_some) {
-                    let [near1, near2] = near;
-                    (domain1, domain2) = (near1.unwrap_or(domain1), near2.unwrap_or(domain2));
-                    mate_intersection(
-                        k,
-                        &mut OffsetSurfaceSolveContext(brep),
-                        [Some(ext_surface1), Some(ext_surface2)],
-                        [&s1, other],
-                        [&domain1, &domain2],
-                        [march_tol, ssi_tol],
-                        None,
-                    )?
-                } else {
-                    whole?
-                }
+                    None,
+                )?
+            } else {
+                whole?
             }
         };
 
