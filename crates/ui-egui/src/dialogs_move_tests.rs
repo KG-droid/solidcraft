@@ -7455,3 +7455,108 @@ fn stop_at_contact_keeps_the_expression_of_a_move_left_pending() {
     stands_at(&h, 5.0);
     assert!(h.app.session.pending_moves.contains_key(&slider));
 }
+
+/// A 20 mm cube at the origin and a 10 mm cube at (60, 37, 11), level with it on no axis, with
+/// Face Distance open on the first: its right face, then the other's left face, are picked.
+fn two_uneven_cubes() -> (crate::scenario::Harness, Dialog) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[60,37,11]})).unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, FACE_DISTANCE);
+    d.active = 0;
+    d.pick(&h.app.session, body("Body1"));
+    for (active, at) in [(1, Vec3::new(20.0, 10.0, 10.0)), (2, Vec3::new(60.0, 42.0, 16.0))] {
+        assert_eq!(d.active, active);
+        let face = crate::dialogs::face_sel(&h.app.session, at).unwrap();
+        d.pick(&h.app.session, face);
+    }
+    (h, d)
+}
+
+fn face_at(h: &crate::scenario::Harness, x: f64, y: f64, z: f64) -> Sel {
+    crate::dialogs::face_sel(&h.app.session, Vec3::new(x, y, z)).unwrap()
+}
+
+#[test]
+fn face_distance_slides_square_to_the_faces_and_leaves_the_body_out_of_line() {
+    let (mut h, mut d) = two_uneven_cubes();
+    for (typed, x) in [("0 mm", 40.0), ("5 mm", 35.0), ("40 mm", 0.0), ("70 mm", -30.0)] {
+        type_distance(&mut d, typed);
+        let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+        assert_eq!(cmds.len(), 1);
+        near(apply_point(&transform(&h.app, &cmds[0].1).unwrap(), Vec3::ZERO), Vec3::new(x, 0.0, 0.0));
+    }
+    type_distance(&mut d, "5 mm");
+    assert_shown_where_ok_puts_it(&mut h.app, &d);
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Body1").0, Vec3::new(35.0, 0.0, 0.0));
+    near(world_bounds(&h, "Body2").0, Vec3::new(60.0, 37.0, 11.0));
+}
+
+#[test]
+fn face_distance_follows_a_parameter_after_ok() {
+    let (mut h, mut d) = two_uneven_cubes();
+    h.app.run("parameters.add", json!({"name": "gap", "expression": "5 mm"})).unwrap();
+    type_distance(&mut d, "gap");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Body1").1, Vec3::new(55.0, 20.0, 20.0));
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "12 mm"})).unwrap();
+    h.settle();
+    near(world_bounds(&h, "Body1").1, Vec3::new(48.0, 20.0, 20.0));
+}
+
+#[test]
+fn face_distance_measures_from_where_an_earlier_move_left_the_face() {
+    let (h, mut d) = two_uneven_cubes();
+    // Turned a quarter about Z and moved 7 along Y: the picked right face now looks along Y.
+    d.extra.insert("chain".into(), json!(rigid(Vec3::new(0.0, 7.0, 0.0), Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2)));
+    d.inputs[2].items = vec![face_at(&h, 65.0, 37.0, 16.0)];
+    type_distance(&mut d, "5 mm");
+    // The face is at y = 27 then, and ends at 32, 5 in front of the other's at 37.
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    near(apply_point(&transform(&h.app, &cmds[0].1).unwrap(), Vec3::new(20.0, 0.0, 0.0)), Vec3::new(0.0, 32.0, 0.0));
+}
+
+#[test]
+fn face_distance_says_which_pick_is_wrong_and_refuses_ok() {
+    let (h, good) = two_uneven_cubes();
+    let refused = |from: Option<Sel>, to: Option<Sel>, id: &str| {
+        let mut d = good.clone();
+        d.inputs[1].items = from.into_iter().collect();
+        d.inputs[2].items = to.into_iter().collect();
+        assert_eq!(face_gap(&h.app, &d).unwrap_err(), id);
+        assert!(crate::dialogs::apply_commands(&h.app, &d).is_err(), "{id}");
+        // An earlier move is not applied on its own either, but stays in the preview.
+        d.extra.insert("chain".into(), json!(rigid(Vec3::new(3.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)));
+        assert!(crate::dialogs::apply_commands(&h.app, &d).is_err(), "{id}");
+        assert_eq!(crate::dialogs::preview_commands(&h.app, &d).unwrap().len(), 1, "{id}");
+    };
+    let (right, left) = (face_at(&h, 20.0, 10.0, 10.0), face_at(&h, 60.0, 42.0, 16.0));
+    refused(None, Some(left.clone()), "move.face_moving_needed");
+    refused(Some(right.clone()), None, "move.face_fixed_needed");
+    refused(Some(left.clone()), Some(left), "move.face_moving_elsewhere");
+    refused(Some(right.clone()), Some(face_at(&h, 0.0, 10.0, 10.0)), "move.face_fixed_moves");
+    refused(Some(right), Some(face_at(&h, 65.0, 42.0, 21.0)), "move.face_not_parallel");
+}
+
+#[test]
+fn face_distance_moves_a_component_by_its_placement() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[60,37,11],"body_name":"Stop"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Mover"})).unwrap();
+    let id = h.app.session.doc.occurrences[0].id;
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, FACE_DISTANCE);
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![id] }];
+    d.inputs[1].items = vec![face_at(&h, 20.0, 10.0, 10.0)];
+    d.inputs[2].items = vec![face_at(&h, 60.0, 42.0, 16.0)];
+    type_distance(&mut d, "5 mm");
+    assert_eq!(crate::dialogs::apply_commands(&h.app, &d).unwrap()[0].0, "occurrence.move");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Mover").0, Vec3::new(35.0, 0.0, 0.0));
+}

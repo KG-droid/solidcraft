@@ -3189,6 +3189,7 @@ impl Dialog {
             Kind::Move { mode, x, y, z, rx, ry, rz, angle } => match *mode {
                 crate::dialogs_move::ROTATE => ("Angle", ValueKind::Angle, angle),
                 crate::dialogs_move::POINT_TO_POINT => return None,
+                crate::dialogs_move::FACE_DISTANCE => ("Distance", ValueKind::Length, x),
                 _ if move_along => ("Distance", ValueKind::Length, x),
                 _ => match move_field {
                     1 => (move_labels[1], ValueKind::Length, y),
@@ -4409,7 +4410,13 @@ impl Dialog {
         // optional and stays unvisited.
         let picks_more = matches!(
             self.kind,
-            Kind::Move { mode: crate::dialogs_move::ROTATE | crate::dialogs_move::POINT_TO_POINT | crate::dialogs_move::POINT_TO_POSITION, .. }
+            Kind::Move {
+                mode: crate::dialogs_move::ROTATE
+                    | crate::dialogs_move::POINT_TO_POINT
+                    | crate::dialogs_move::POINT_TO_POSITION
+                    | crate::dialogs_move::FACE_DISTANCE,
+                ..
+            }
         ) || crate::dialogs_move::along_picked(&self.kind, &self.inputs);
         if picks_more
             && self.active == 0

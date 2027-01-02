@@ -1,5 +1,5 @@
-//! Move/Copy: the move types (Free Move, Translate, Rotate, Point to Point, Point to Position),
-//! their rows and inputs, the triad on the canvas and the solid.move they make. Nothing
+//! Move/Copy: the move types (Free Move, Translate, Rotate, Point to Point, Point to Position,
+//! Face Distance), their rows and inputs, the triad on the canvas and the solid.move they make. Nothing
 //! moves until a value is typed or the triad is dragged. Switching the type keeps the move made
 //! so far, and the next type moves the bodies on from where it left them: one solid.move holds
 //! the whole chain.
@@ -29,14 +29,19 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gizmo::{self, Change, Drag};
-use crate::selection::{BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
+use crate::selection::{BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, PLANAR_FACES, SNAP_POINTS, SelInput, VERTICES};
 
-pub const TYPES: [&str; 5] = ["Free Move", "Translate", "Rotate", "Point to Point", "Point to Position"];
+pub const TYPES: [&str; 6] = ["Free Move", "Translate", "Rotate", "Point to Point", "Point to Position", "move.face_distance"];
 pub const FREE: usize = 0;
 pub const TRANSLATE: usize = 1;
 pub const ROTATE: usize = 2;
 pub const POINT_TO_POINT: usize = 3;
 pub const POINT_TO_POSITION: usize = 4;
+/// Slides what moves square to a flat face of another body, until its own picked face stands the
+/// typed distance in front of that face. Sideways it stays where it is.
+pub const FACE_DISTANCE: usize = 5;
+/// How far from parallel, in radians, Face Distance's two faces may be.
+const FACE_DISTANCE_TILT: f64 = 1e-5;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
 /// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
@@ -75,6 +80,10 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
             v.push(SelInput::new("To", PLACEMENT_POINTS, true).places());
         }
         POINT_TO_POSITION => v.push(SelInput::new("Point", PLACEMENT_POINTS, false)),
+        FACE_DISTANCE => {
+            v.push(SelInput::new("move.face_moving", PLANAR_FACES, false).tip("move.face_moving_needed"));
+            v.push(SelInput::new("move.face_fixed", PLANAR_FACES, false).tip("move.face_fixed_needed"));
+        }
         _ => {}
     }
     v
@@ -361,6 +370,49 @@ pub(crate) fn travel_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
     }
 }
 
+/// Face Distance's fixed face: the unit direction out of it, and how far in front of it the
+/// moving face stands before this move. Else the message that says what is missing or wrong.
+fn face_gap(app: &SolveApp, d: &Dialog) -> Result<(Vec3, f64), &'static str> {
+    let moved = bodies_of(app, d);
+    let state = match d.editing {
+        Some((id, _)) => {
+            std::sync::Arc::new(solidcraft_engine::doc::world_state(&app.session.doc, &app.session.model.state_before(id)).unwrap_or_default())
+        }
+        None => crate::open_meshing::session_world(&app.session),
+    };
+    let plane = |pick: Option<&Sel>, missing: &'static str| {
+        let Some(Sel::Face { body, index, .. }) = pick else { return Err(missing) };
+        let plane = state.body(body).and_then(|b| b.body.planar_face(*index)).ok_or(missing)?;
+        Ok((plane.origin, plane.normal()))
+    };
+    let (from, to) = (items(d, 1).first(), items(d, 2).first());
+    let (point, normal) = plane(from, "move.face_moving_needed")?;
+    if !from.is_some_and(|s| on_moved(&moved, s)) {
+        return Err("move.face_moving_elsewhere");
+    }
+    let target = plane(to, "move.face_fixed_needed")?;
+    // Parts joined to a moved component go with it, so a face of one never gets closer.
+    let mut carried_along = moved;
+    for path in expanded_placements(app, &placements(d)) {
+        carried_along.extend(app.session.occurrence_bodies(&path, true).unwrap_or_default());
+    }
+    if to.is_some_and(|s| on_moved(&carried_along, s)) {
+        return Err("move.face_fixed_moves");
+    }
+    let (point, normal) = chain(d).map_or((point, normal), |c| (apply_point(&c, point), apply_vector(&c, normal)));
+    cad_geom::axis_geom::plane_gap((point, normal), target, FACE_DISTANCE_TILT).ok_or("move.face_not_parallel")
+}
+
+/// What Face Distance still needs, under its Move Type.
+pub(crate) fn face_distance_row(app: &SolveApp, d: &Dialog, host: &mut impl ToolBody) {
+    if matches!(d.kind, Kind::Move { mode: FACE_DISTANCE, .. })
+        && !bodies_empty(d)
+        && let Err(id) = face_gap(app, d)
+    {
+        host.show([Field::hint("face_distance_hint", solidcraft_ui_text::tr_by_id(id))]);
+    }
+}
+
 /// Translate's Direction choices: along the world's X, Y and Z, or along a picked direction.
 const DIRECTIONS: [&str; 2] = ["move.translate_direction_world", "move.translate_direction_picked"];
 
@@ -423,20 +475,27 @@ fn picked_direction(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
 }
 
 /// `distance` along the unit `direction` as X, Y and Z lengths. A parameter in it stays, so the
-/// move still follows it; without one the lengths are exact millimetres.
-fn along(app: &SolveApp, direction: Vec3, distance: &str) -> Result<Value, String> {
+/// move still follows it; without one the lengths are exact millimetres. `start` (mm) is how far
+/// along the move begins, taken off the distance.
+fn along(app: &SolveApp, direction: Vec3, distance: &str, start: f64) -> Result<Value, String> {
     // Written into three lengths, a definition (`w = 30`) would be made three times.
     crate::length_input::no_definition(distance, "Distance")?;
     let v = len(app, distance)?;
     // Rounding left by a tilted frame is no part of the direction.
     let direction = Vec3::from(<[f64; 3]>::from(direction).map(|c| if c.abs() < 1e-12 { 0.0 } else { c }));
     if solidcraft_engine::doc::expr::references(distance).is_empty() {
-        return Ok(json!(cad_geom::vector::scaled(direction.into(), v).map(|c| format!("{} mm", c + 0.0))));
+        return Ok(json!(cad_geom::vector::scaled(direction.into(), v - start).map(|c| format!("{} mm", c + 0.0))));
     }
     let mut onto = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 0.0);
     onto[0] = [direction.x, direction.y, direction.z, 0.0];
     let mut lengths = [distance, "0", "0"].map(solidcraft_engine::doc::Expr::new);
-    solidcraft_engine::doc::map_vector_expr(&onto, &mut lengths);
+    if start == 0.0 {
+        solidcraft_engine::doc::map_vector_expr(&onto, &mut lengths);
+    } else {
+        let [x, y, z] = cad_geom::vector::scaled(direction.into(), -start);
+        onto[3] = [x, y, z, 1.0];
+        solidcraft_engine::doc::map_point_expr(&onto, &mut lengths);
+    }
     Ok(json!(lengths.map(String::from)))
 }
 
@@ -526,11 +585,11 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
-    // An edited move switched to Point to Point or Point to Position starts again from the
-    // bodies' original place (#32161): its From point is picked where they stood before the move,
+    // An edited move switched to Point to Point, Point to Position or Face Distance starts again
+    // from the bodies' original place (#32161): its From point or face is picked where they stood before the move,
     // so the move made so far is dropped instead of kept. Every such switch does this, so a step
     // picked earlier in the same edit goes too. A new Move window keeps the move made so far.
-    let restart = d.editing.is_some() && matches!(m, POINT_TO_POINT | POINT_TO_POSITION);
+    let restart = d.editing.is_some() && matches!(m, POINT_TO_POINT | POINT_TO_POSITION | FACE_DISTANCE);
     if restart {
         d.extra.remove("chain");
     }
@@ -581,7 +640,7 @@ fn picked_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
     if solidcraft_engine::doc::expr::references(x).is_empty() {
         return None;
     }
-    serde_json::from_value(along(app, picked_direction(app, d)?, x).ok()?).ok()
+    serde_json::from_value(along(app, picked_direction(app, d)?, x, 0.0).ok()?).ok()
 }
 
 /// Refuses OK for a distance typed along a direction that is not picked yet. After an earlier
@@ -931,7 +990,7 @@ pub(crate) fn add_body_click(app: &mut SolveApp, hits: &[crate::viewport::Hit], 
     }
     let Some(d) = app.dialog.as_mut() else { return false };
     let Kind::Move { mode, .. } = d.kind else { return false };
-    let picks_more = matches!(mode, ROTATE | POINT_TO_POINT | POINT_TO_POSITION) || along_picked(&d.kind, &d.inputs);
+    let picks_more = matches!(mode, ROTATE | POINT_TO_POINT | POINT_TO_POSITION | FACE_DISTANCE) || along_picked(&d.kind, &d.inputs);
     if !picks_more || d.active == 0 || d.inputs.first().is_none_or(|i| i.accept & BODIES == 0) {
         return false;
     }
@@ -1026,6 +1085,7 @@ fn check_no_inline_defs(d: &Dialog) -> Result<(), String> {
         TRANSLATE => &[("X Distance", x), ("Y Distance", y), ("Z Distance", z)],
         ROTATE => &[("Angle", angle)],
         POINT_TO_POSITION => &[("X", x), ("Y", y), ("Z", z)],
+        FACE_DISTANCE => &[("Distance", x)],
         _ => &[],
     };
     for (label, text) in fields {
@@ -1359,6 +1419,10 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     if !preview {
         validate_directions(app, d)?;
         check_direction_picked(app, d)?;
+        // After an earlier type's move, OK would make that move alone and drop the distance.
+        if matches!(d.kind, Kind::Move { mode: FACE_DISTANCE, .. }) && !bodies_empty(d) {
+            face_gap(app, d).map_err(|id| solidcraft_ui_text::tr_by_id(id).to_owned())?;
+        }
     }
     if d.extra.contains_key(FROM_PIVOT) {
         if stale_pivot(app, d) || items(d, 1).len() > 1 || items(d, to_index(d)).len() > 1 {
@@ -1788,6 +1852,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, d: &mut Dialog, move_constraint: &M
         }
     };
     match *mode {
+        FACE_DISTANCE => gated_row(all_on, "distance", "Distance", x),
         TRANSLATE if along_picked => gated_row(all_on, "distance", "Distance", x),
         FREE | TRANSLATE => {
             gated_row(t_on[0], "x_distance", labels[0], x);
@@ -2452,7 +2517,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
             let Some(direction) = picked_direction(app, d) else {
                 return Ok(Step::Needs(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned()));
             };
-            p["translate"] = along(app, direction, x)?;
+            p["translate"] = along(app, direction, x, 0.0)?;
         }
         TRANSLATE => p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]),
         FREE => {
@@ -2554,6 +2619,10 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
             };
             p["translate"] = point_delta(to - from);
         }
+        FACE_DISTANCE => match face_gap(app, d) {
+            Ok((out, gap)) => p["translate"] = along(app, out, x, gap)?,
+            Err(id) => return Ok(Step::Needs(solidcraft_ui_text::tr_by_id(id).to_owned())),
+        },
         _ => {
             let from = match need_point(1, "the point to move") {
                 Ok(from) => from,
@@ -3475,6 +3544,7 @@ fn parameter_after_zero(app: &SolveApp, d: &Dialog) -> bool {
     match *mode {
         FREE => [x, y, z, rx, ry, rz].into_iter().any(|s| linked(s)),
         TRANSLATE | POINT_TO_POSITION => [x, y, z].into_iter().any(|s| linked(s)),
+        FACE_DISTANCE => linked(x),
         ROTATE => {
             // Only Rotate has pivot fields on a new move. A resolved pick wins as in rotate_pivot.
             let picked = sel_point(app, d, items(d, 2).first()).is_some();

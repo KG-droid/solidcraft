@@ -1486,7 +1486,7 @@
     "case": "Move in world axes",
     "route": "edit",
     "commands": ["solid.move", "occurrence.move"],
-    "mode": "Free Move, Translate, Rotate, Point to Point, Point to Position",
+    "mode": "Free Move, Translate, Rotate, Point to Point, Point to Position, Face Distance",
     "input": "Bodies or free components, copy, pivot, world translation and ordered turns",
     "owner": "Move/Copy dialog",
     "handler": ["canvas.rs", "dialogs_move.rs::commands", "gizmo.rs::ring_order"],

@@ -38,6 +38,24 @@ pub fn travel_along(
     (target.is_finite() && distance.is_finite()).then_some((target, distance))
 }
 
+/// How far the plane `face` stands in front of the plane `target`, along the unit normal of
+/// `target`. Each plane is a point on it and its normal. Negative behind `target`. Returns that
+/// unit normal too. The planes may face each other or the same way; `None` where they are more
+/// than `angle` radians from parallel.
+#[must_use]
+pub fn plane_gap(
+    face: (Vec3, Vec3),
+    target: (Vec3, Vec3),
+    angle: f64,
+) -> Option<(Vec3, f64)> {
+    let normal = target.1.normalized()?;
+    if !crate::affine::directions_parallel(face.1.into(), normal.into(), angle) {
+        return None;
+    }
+    let gap = (face.0 - target.0).dot(normal);
+    gap.is_finite().then_some((normal, gap))
+}
+
 /// Whether directions `a` and `b` are square to each other: their dot product is within `slack`
 /// of zero. For unit directions the dot product is the cosine of the angle between them, so
 /// `slack` is about how far from square, in radians, they may be.
@@ -345,6 +363,18 @@ mod tests {
             polls == 3
         });
         assert_eq!(samples, None);
+    }
+
+    #[test]
+    fn a_plane_gap_is_signed_along_the_target_and_ignores_sideways_offsets() {
+        let target = (Vec3::new(10.0, 3.0, 4.0), Vec3::new(2.0, 0.0, 0.0));
+        let gap = |x: f64, normal: Vec3| plane_gap((Vec3::new(x, -50.0, 90.0), normal), target, 1e-6);
+        assert_eq!(gap(35.0, -Vec3::X), Some((Vec3::X, 25.0)));
+        assert_eq!(gap(35.0, Vec3::X), Some((Vec3::X, 25.0)));
+        assert_eq!(gap(4.0, -Vec3::X), Some((Vec3::X, -6.0)));
+        assert_eq!(gap(35.0, Vec3::new(1.0, 0.01, 0.0)), None);
+        assert_eq!(gap(35.0, Vec3::ZERO), None);
+        assert_eq!(gap(f64::NAN, Vec3::X), None);
     }
 
     #[test]

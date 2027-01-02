@@ -1,0 +1,82 @@
+{
+  "en": {
+    "move.face_distance": "Face Distance",
+    "move.face_fixed": "Fixed face",
+    "move.face_fixed_moves": "This face moves with the selection. Pick a face of something that stays.",
+    "move.face_fixed_needed": "Pick the flat face to measure the distance from.",
+    "move.face_moving": "Moving face",
+    "move.face_moving_elsewhere": "This face is not on the selection. Pick a face of what you are moving.",
+    "move.face_moving_needed": "Pick a flat face on what you are moving.",
+    "move.face_not_parallel": "These faces are not parallel. Pick two parallel flat faces."
+  },
+  "de": {
+    "move.face_distance": "Flächenabstand",
+    "move.face_fixed": "Feste Fläche",
+    "move.face_fixed_moves": "Diese Fläche bewegt sich mit der Auswahl. Wählen Sie eine Fläche von etwas, das stehen bleibt.",
+    "move.face_fixed_needed": "Wählen Sie die ebene Fläche, von der aus der Abstand gemessen wird.",
+    "move.face_moving": "Bewegte Fläche",
+    "move.face_moving_elsewhere": "Diese Fläche gehört nicht zur Auswahl. Wählen Sie eine Fläche des bewegten Objekts.",
+    "move.face_moving_needed": "Wählen Sie eine ebene Fläche am bewegten Objekt.",
+    "move.face_not_parallel": "Diese Flächen sind nicht parallel. Wählen Sie zwei parallele ebene Flächen."
+  },
+  "ar": {
+    "move.face_distance": "المسافة بين الوجهين",
+    "move.face_fixed": "الوجه الثابت",
+    "move.face_fixed_moves": "يتحرك هذا الوجه مع التحديد. اختر وجهًا من شيء يبقى ثابتًا.",
+    "move.face_fixed_needed": "اختر الوجه المستوي الذي تُقاس المسافة منه.",
+    "move.face_moving": "الوجه المتحرك",
+    "move.face_moving_elsewhere": "هذا الوجه ليس ضمن التحديد. اختر وجهًا مما تحركه.",
+    "move.face_moving_needed": "اختر وجهًا مستويًا مما تحركه.",
+    "move.face_not_parallel": "هذان الوجهان غير متوازيين. اختر وجهين مستويين متوازيين."
+  },
+  "he": {
+    "move.face_distance": "מרחק בין פאות",
+    "move.face_fixed": "פאה קבועה",
+    "move.face_fixed_moves": "הפאה הזו זזה עם הבחירה. בחרו פאה של משהו שנשאר במקומו.",
+    "move.face_fixed_needed": "בחרו את הפאה השטוחה שממנה נמדד המרחק.",
+    "move.face_moving": "פאה זזה",
+    "move.face_moving_elsewhere": "הפאה הזו אינה חלק מהבחירה. בחרו פאה של מה שאתם מזיזים.",
+    "move.face_moving_needed": "בחרו פאה שטוחה על מה שאתם מזיזים.",
+    "move.face_not_parallel": "הפאות האלה אינן מקבילות. בחרו שתי פאות שטוחות ומקבילות."
+  },
+  "ja": {
+    "move.face_distance": "面間距離",
+    "move.face_fixed": "固定する面",
+    "move.face_fixed_moves": "この面は選択したものと一緒に動きます。動かないものの面を選択してください。",
+    "move.face_fixed_needed": "距離の基準にする平らな面を選択してください。",
+    "move.face_moving": "移動する面",
+    "move.face_moving_elsewhere": "この面は選択したものの面ではありません。移動するものの面を選択してください。",
+    "move.face_moving_needed": "移動するものの平らな面を選択してください。",
+    "move.face_not_parallel": "これらの面は平行ではありません。平行な平らな面を 2 つ選択してください。"
+  },
+  "ko": {
+    "move.face_distance": "면 간 거리",
+    "move.face_fixed": "고정 면",
+    "move.face_fixed_moves": "이 면은 선택한 항목과 함께 움직입니다. 움직이지 않는 항목의 면을 선택하세요.",
+    "move.face_fixed_needed": "거리를 잴 기준이 되는 평평한 면을 선택하세요.",
+    "move.face_moving": "이동할 면",
+    "move.face_moving_elsewhere": "이 면은 선택한 항목에 있지 않습니다. 이동할 항목의 면을 선택하세요.",
+    "move.face_moving_needed": "이동할 항목의 평평한 면을 선택하세요.",
+    "move.face_not_parallel": "두 면이 평행하지 않습니다. 평행하고 평평한 면 두 개를 선택하세요."
+  },
+  "vi": {
+    "move.face_distance": "Khoảng cách mặt",
+    "move.face_fixed": "Mặt cố định",
+    "move.face_fixed_moves": "Mặt này di chuyển cùng lựa chọn. Hãy chọn một mặt của đối tượng đứng yên.",
+    "move.face_fixed_needed": "Chọn mặt phẳng để đo khoảng cách từ đó.",
+    "move.face_moving": "Mặt di chuyển",
+    "move.face_moving_elsewhere": "Mặt này không thuộc lựa chọn. Hãy chọn một mặt của đối tượng đang di chuyển.",
+    "move.face_moving_needed": "Chọn một mặt phẳng trên đối tượng đang di chuyển.",
+    "move.face_not_parallel": "Các mặt này không song song. Hãy chọn hai mặt phẳng song song."
+  },
+  "zh": {
+    "move.face_distance": "面间距",
+    "move.face_fixed": "固定面",
+    "move.face_fixed_moves": "此面会随所选对象一起移动。请选择保持不动的对象上的面。",
+    "move.face_fixed_needed": "选择用来测量距离的平面。",
+    "move.face_moving": "移动面",
+    "move.face_moving_elsewhere": "此面不在所选对象上。请选择要移动的对象上的面。",
+    "move.face_moving_needed": "在要移动的对象上选择一个平面。",
+    "move.face_not_parallel": "这两个面不平行。请选择两个平行的平面。"
+  }
+}
